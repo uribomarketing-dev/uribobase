@@ -279,7 +279,8 @@ var GAP_STATUS = {
   ASKING: '確認中',
   ANSWERED: '回答済',
   ESCALATED: 'エスカレーション中',
-  DONE: '完了'
+  DONE: '完了',
+  EXPIRED: '期限切れ'   // 聞く意味が無くなった（対象の月がもう始まった等）。答えは無いまま閉じた
 };
 
 /** 送信状態 @type {Object.<string,string>} */

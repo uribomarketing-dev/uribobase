@@ -521,8 +521,8 @@ var ARCHIVE_RULES = [
   },
   {
     sheet: SHEETS.GAP, 日付列: '対象日', 設定: 'archive_after_days',
-    説明: '完了した不足検出',
-    条件: function (r) { return String(r['状態']) === GAP_STATUS.DONE; }
+    説明: '完了・期限切れの不足検出',
+    条件: function (r) { return isClosedGap_(r['状態']); }
   },
   {
     sheet: SHEETS.TASK, 日付列: '作成日時', 設定: 'archive_after_days',

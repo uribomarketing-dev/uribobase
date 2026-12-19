@@ -143,7 +143,7 @@ function apiPing_() {
     ok: true,
     時刻: nowStr_(),
     未取込の補完: findRows(SHEETS.FILL, function (r) { return !isTrue_(r['取込済フラグ']); }).length,
-    未完了の不足: findRows(SHEETS.GAP, function (r) { return String(r['状態']) !== GAP_STATUS.DONE; }).length,
+    未完了の不足: findRows(SHEETS.GAP, function (r) { return !isClosedGap_(r['状態']); }).length,
     テストモード: isTrue_(getSetting('test_mode', 'FALSE'))
   };
 }

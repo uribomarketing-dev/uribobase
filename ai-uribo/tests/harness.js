@@ -2533,6 +2533,32 @@ check('実行ログに機器名（利用者の苗字が入りうる）を書か�
   run(`deviceLabel_({deviceName:'山田様　薬箱',用途種別:'服薬ボックス',対象user_code:'U001',deviceId:'B0E9FE53C6DA'})`) === '服薬ボックス（U001）'
     && run(`deviceLabel_({deviceName:'山田様　薬箱',用途種別:'服薬ボックス',deviceId:'B0E9FE53C6DA'})`) === '服薬ボックス（…C6DA）');
 
+console.log('\n=== T45 始まってしまった月のシフト希望は、聞かずに閉じる ===');
+// 2026-12-19、3か月ぶりにテストモードが解除された。S5には9〜12月分のシフト希望の
+// 不足が51件「検出／確認中」のまま残っており、そのままだと翌朝に
+// 「9月分のシフト希望がまだ届いていません」が実際のLINEで飛ぶところだった。
+run(`[
+  {gap_id:'GAP-T45-OLD', 対象日:'2020-09-01', check_id:'CHK001', 対象:'STF001', 状態:'確認中', 検出日時:'2020-08-20 10:23', 一次確認先staff_id:'STF001'},
+  {gap_id:'GAP-T45-NEW', 対象日:'2099-01-01', check_id:'CHK001', 対象:'STF001', 状態:'検出', 検出日時:'2098-12-20 10:23', 一次確認先staff_id:'STF001'},
+  {gap_id:'GAP-T45-SUP', 対象日:'2020-09-01', check_id:'CHK106', 対象:'U001', 状態:'検出', 検出日時:'2020-09-02 10:23', 一次確認先staff_id:'STF001'}
+].forEach(function (g) { appendRow(SHEETS.GAP, g); })`);
+const expired45 = run('expireStaleShiftGaps_()');
+const gap45 = id => rows('GAP').filter(g => g.gap_id === id)[0];
+check('対象の月が始まったシフト希望は「期限切れ」になる',
+  expired45 >= 1 && gap45('GAP-T45-OLD').状態 === '期限切れ' && !!gap45('GAP-T45-OLD').完了日時, gap45('GAP-T45-OLD'));
+check('「完了」にはしない（答えは無かった、を残す）', gap45('GAP-T45-OLD').状態 !== '完了');
+check('これから来る月のシフト希望は閉じない', gap45('GAP-T45-NEW').状態 === '検出', gap45('GAP-T45-NEW'));
+check('支援記録の不足は、古くても閉じない', gap45('GAP-T45-SUP').状態 === '検出', gap45('GAP-T45-SUP'));
+check('期限切れは、送る対象に入らない',
+  !run('pendingGaps_()').some(g => g.gap_id === 'GAP-T45-OLD'));
+check('期限切れは「未完了」に数えない',
+  run('isClosedGap_("期限切れ")') === true && run('isClosedGap_("完了")') === true && run('isClosedGap_("確認中")') === false);
+check('朝の処理が、送る前にこれを呼んでいる',
+  /expireStaleShiftGaps_\(\)[\s\S]*dispatchPendingGaps_\(/.test(String(run('morningBatch.toString()'))));
+// 後ろの試験に影響しないよう片付ける
+run(`findRows(SHEETS.GAP, function (r) { return /^GAP-T45-/.test(String(r.gap_id)); })
+  .forEach(function (g) { updateRow(SHEETS.GAP, g._row, { 状態: '完了' }); })`);
+
 console.log('\n=== T18 GAS貼り付け用の全部入りファイル ===');
 // 1万行のコピーは静かに切れる。切れたまま動くのがいちばん厄介なので、
 // 貼った本人がその場で気づけるかを確かめる

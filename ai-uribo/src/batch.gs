@@ -104,6 +104,8 @@ function morningBatch(e) {
       safely_(proc, function () { scanAlerts_(targetDate); });
       var gaps = safely_(proc, function () { return detectGaps(targetDate, ['R01', 'R02', 'R05']); }, []);
       safely_(proc, function () { registerGaps(gaps); });
+      // もう聞いても意味が無い質問（始まってしまった月のシフト希望）は、送る前に閉じる
+      safely_(proc, function () { expireStaleShiftGaps_(); });
 
       var md = formatMd_(targetDate);
       var sentTotal = dispatchPendingGaps_(
@@ -301,7 +303,7 @@ function weeklyDigest(e) {
       return d >= from && d <= to;
     });
     var done = gapsInRange.filter(function (r) { return String(r['状態']) === GAP_STATUS.DONE; });
-    var open = gapsInRange.filter(function (r) { return String(r['状態']) !== GAP_STATUS.DONE; });
+    var open = gapsInRange.filter(function (r) { return !isClosedGap_(r['状態']); });
     var stale = safely_(proc, function () { return findStaleGaps_(); }, []);
 
     var answers = findRows(SHEETS.TASK, function (r) {
@@ -427,6 +429,40 @@ function pendingGaps_(filter) {
     var check = checkById_(g['check_id']);
     return filter(g, check);
   });
+}
+
+/**
+ * 閉じた不足か（答えが付いた「完了」と、聞く意味が無くなった「期限切れ」）。
+ * @param {*} status S5の状態
+ * @return {boolean}
+ */
+function isClosedGap_(status) {
+  var st = String(status);
+  return st === GAP_STATUS.DONE || st === GAP_STATUS.EXPIRED;
+}
+
+/**
+ * 対象の月がもう始まっているシフト希望の不足を「期限切れ」で閉じる。
+ *
+ * テストモードが長く続いたあとに解除すると、溜まっていた過去の月の質問
+ * （12月に「9月分のシフト希望がまだ届いていません」）が一斉に飛ぶ。
+ * 答えようが無い質問は、本物の質問まで読まれなくする。
+ * 「完了」にはしない（答えは無かった、という事実を残す）。
+ *
+ * @return {number} 閉じた件数
+ */
+function expireStaleShiftGaps_() {
+  var today = todayStr_();
+  var stale = pendingGaps_(function (g, check) {
+    return check && String(check['対象種別']) === 'shift' && toDateStr_(g['対象日']) <= today;
+  });
+  stale.forEach(function (g) {
+    updateRow(SHEETS.GAP, g._row, { '状態': GAP_STATUS.EXPIRED, '完了日時': nowStr_() });
+  });
+  if (stale.length) {
+    logInfo('expireStaleShiftGaps_', '対象の月が始まったシフト希望の確認 ' + stale.length + '件を「期限切れ」で閉じました');
+  }
+  return stale.length;
 }
 
 /**
