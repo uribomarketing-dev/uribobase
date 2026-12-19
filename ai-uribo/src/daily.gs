@@ -38,6 +38,29 @@ function boxOpenTime_(r) {
 }
 
 /**
+ * ある利用者の1日ぶんの薬箱ログから、「開けた時刻」の並びを作る。
+ *
+ * 通知（開閉：open）は開けた瞬間に1回届くので、そのまま1回と数える。
+ * 定時の状態確認（状態:open）は「いま開いている」を返すだけで、開けっぱなしなら
+ * 1時間ごとに何度でも返る。通知が届いている日は通知だけを数え、
+ * 通知が1件も無い日に限って、状態確認を「少なくとも1回は開いた」として1回だけ数える。
+ * @param {Array.<Object>} rows その利用者・その日の raw_switchbot の行
+ * @return {Array.<string>} 開けた時刻（HH:mm）の配列
+ */
+function boxOpenTimes_(rows) {
+  var byHook = [];
+  var byPoll = [];
+  var seen = {};
+  rows.forEach(function (r) {
+    var t = boxOpenTime_(r);
+    if (!t || seen[t]) return;
+    seen[t] = true;
+    (/^状態:/.test(String(r['値'] || '').trim()) ? byPoll : byHook).push(t);
+  });
+  return byHook.length ? byHook : byPoll.slice(0, 1);
+}
+
+/**
  * 時刻（HH:mm）を、朝・昼・夕・夜の区分（0〜3）にする。
  * @param {string} hhmm 時刻
  * @return {number} 0=朝 1=昼 2=夕 3=夜
@@ -67,12 +90,11 @@ function buildDailyRows_() {
     if (!date) return;
     var key = date + '\t' + code;
     var d = days[key];
-    if (!d) d = days[key] = { date: date, code: code, times: [], seen: {}, human: 0, estimated: 0 };
+    if (!d) d = days[key] = { date: date, code: code, box: [], times: [], human: 0, estimated: 0 };
 
     var type = String(r['対象種別']);
     if (type === 'raw_switchbot' && String(r['項目名']) === '服薬') {
-      var t = boxOpenTime_(r);
-      if (t && !d.seen[t]) { d.seen[t] = true; d.times.push(t); }
+      d.box.push(r);
     } else if (type === 'support') {
       if (String(r['確度']) === CERTAINTY.ESTIMATED) d.estimated++;
       else if (autoIds.indexOf(String(r['取込元'])) < 0) d.human++;
@@ -80,7 +102,10 @@ function buildDailyRows_() {
   });
 
   var now = nowStr_();
-  return Object.keys(days).map(function (k) { return days[k]; })
+  return Object.keys(days).map(function (k) {
+    days[k].times = boxOpenTimes_(days[k].box);
+    return days[k];
+  })
     .filter(function (d) { return d.times.length || d.human || d.estimated; })
     .sort(function (a, b) {
       return a.date === b.date ? (a.code < b.code ? -1 : 1) : (a.date < b.date ? 1 : -1);

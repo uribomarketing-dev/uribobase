@@ -321,7 +321,7 @@ function runAutoFillBody_(proc, targetDate) {
  * 開いた事実だけを数え、1日に何度開いても記録は1件にする。
  *
  *   開閉：open（07:42）     … 開いた（通知）。時刻はかっこの中
- *   状態:open               … 開いている（定時確認）。時刻は取り込んだ時刻
+ *   状態:open               … 開いている（定時確認）。通知が1件も無い日だけ、1回として数える
  *   開閉：close／状態:close … 閉じた・閉じている。数えない
  *   状態:timeOutNotClose    … 開いたまま。いつ開いたか分からないので数えない
  *   それ以外（手入力など）  … 形式が分からないものは捨てずに、そのまま1件として残す
@@ -334,34 +334,34 @@ function summarizeBoxOpens_(raws) {
   var order = [];
   raws.forEach(function (r) {
     var target = String(r['対象'] || 'ALL');
-    var v = String(r['値'] || '').trim();
-    var sensorFormat = /^(開閉：|状態:)/.test(v);
-    var token = sensorFormat ? boxOpenTime_(r) : v;
-    if (!token) return;                                     // 閉じた・開いたまま は数えない
     if (!byTarget[target]) {
-      byTarget[target] = { first: r, times: [], other: [], seen: {} };
+      byTarget[target] = { first: r, sensor: [], other: [], seen: {} };
       order.push(target);
     }
-    var bucket = byTarget[target];
-    if (bucket.seen[token]) return;                         // 同じ分の通知と状態確認を二重に数えない
-    bucket.seen[token] = true;
-    (sensorFormat ? bucket.times : bucket.other).push(token);
+    var b = byTarget[target];
+    var v = String(r['値'] || '').trim();
+    if (/^(開閉：|状態:)/.test(v)) { b.sensor.push(r); return; }
+    if (v && !b.seen[v]) { b.seen[v] = true; b.other.push(v); }
   });
 
-  return order.map(function (target) {
+  var out = [];
+  order.forEach(function (target) {
     var b = byTarget[target];
+    var times = boxOpenTimes_(b.sensor);
     var parts = [];
-    if (b.times.length) {
-      var shown = b.times.slice(0, 12);
-      parts.push(b.times.length + '回（' + shown.join('・')
-        + (b.times.length > shown.length ? '・ほか' + (b.times.length - shown.length) + '回' : '') + '）');
+    if (times.length) {
+      var shown = times.slice(0, 12);
+      parts.push(times.length + '回（' + shown.join('・')
+        + (times.length > shown.length ? '・ほか' + (times.length - shown.length) + '回' : '') + '）');
     }
     if (b.other.length) parts.push(b.other.join('・'));
-    var out = {};
-    Object.keys(b.first).forEach(function (k) { out[k] = b.first[k]; });
-    out['値'] = parts.join('／');
-    return out;
+    if (!parts.length) return;                              // 一度も開いていない人は記録を作らない
+    var row = {};
+    Object.keys(b.first).forEach(function (k) { row[k] = b.first[k]; });
+    row['値'] = parts.join('／');
+    out.push(row);
   });
+  return out;
 }
 
 /**

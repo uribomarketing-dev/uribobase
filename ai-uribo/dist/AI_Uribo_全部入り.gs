@@ -3385,7 +3385,7 @@ function runAutoFillBody_(proc, targetDate) {
  * 開いた事実だけを数え、1日に何度開いても記録は1件にする。
  *
  *   開閉：open（07:42）     … 開いた（通知）。時刻はかっこの中
- *   状態:open               … 開いている（定時確認）。時刻は取り込んだ時刻
+ *   状態:open               … 開いている（定時確認）。通知が1件も無い日だけ、1回として数える
  *   開閉：close／状態:close … 閉じた・閉じている。数えない
  *   状態:timeOutNotClose    … 開いたまま。いつ開いたか分からないので数えない
  *   それ以外（手入力など）  … 形式が分からないものは捨てずに、そのまま1件として残す
@@ -3398,34 +3398,34 @@ function summarizeBoxOpens_(raws) {
   var order = [];
   raws.forEach(function (r) {
     var target = String(r['対象'] || 'ALL');
-    var v = String(r['値'] || '').trim();
-    var sensorFormat = /^(開閉：|状態:)/.test(v);
-    var token = sensorFormat ? boxOpenTime_(r) : v;
-    if (!token) return;                                     // 閉じた・開いたまま は数えない
     if (!byTarget[target]) {
-      byTarget[target] = { first: r, times: [], other: [], seen: {} };
+      byTarget[target] = { first: r, sensor: [], other: [], seen: {} };
       order.push(target);
     }
-    var bucket = byTarget[target];
-    if (bucket.seen[token]) return;                         // 同じ分の通知と状態確認を二重に数えない
-    bucket.seen[token] = true;
-    (sensorFormat ? bucket.times : bucket.other).push(token);
+    var b = byTarget[target];
+    var v = String(r['値'] || '').trim();
+    if (/^(開閉：|状態:)/.test(v)) { b.sensor.push(r); return; }
+    if (v && !b.seen[v]) { b.seen[v] = true; b.other.push(v); }
   });
 
-  return order.map(function (target) {
+  var out = [];
+  order.forEach(function (target) {
     var b = byTarget[target];
+    var times = boxOpenTimes_(b.sensor);
     var parts = [];
-    if (b.times.length) {
-      var shown = b.times.slice(0, 12);
-      parts.push(b.times.length + '回（' + shown.join('・')
-        + (b.times.length > shown.length ? '・ほか' + (b.times.length - shown.length) + '回' : '') + '）');
+    if (times.length) {
+      var shown = times.slice(0, 12);
+      parts.push(times.length + '回（' + shown.join('・')
+        + (times.length > shown.length ? '・ほか' + (times.length - shown.length) + '回' : '') + '）');
     }
     if (b.other.length) parts.push(b.other.join('・'));
-    var out = {};
-    Object.keys(b.first).forEach(function (k) { out[k] = b.first[k]; });
-    out['値'] = parts.join('／');
-    return out;
+    if (!parts.length) return;                              // 一度も開いていない人は記録を作らない
+    var row = {};
+    Object.keys(b.first).forEach(function (k) { row[k] = b.first[k]; });
+    row['値'] = parts.join('／');
+    out.push(row);
   });
+  return out;
 }
 
 /**
@@ -6804,6 +6804,29 @@ function boxOpenTime_(r) {
 }
 
 /**
+ * ある利用者の1日ぶんの薬箱ログから、「開けた時刻」の並びを作る。
+ *
+ * 通知（開閉：open）は開けた瞬間に1回届くので、そのまま1回と数える。
+ * 定時の状態確認（状態:open）は「いま開いている」を返すだけで、開けっぱなしなら
+ * 1時間ごとに何度でも返る。通知が届いている日は通知だけを数え、
+ * 通知が1件も無い日に限って、状態確認を「少なくとも1回は開いた」として1回だけ数える。
+ * @param {Array.<Object>} rows その利用者・その日の raw_switchbot の行
+ * @return {Array.<string>} 開けた時刻（HH:mm）の配列
+ */
+function boxOpenTimes_(rows) {
+  var byHook = [];
+  var byPoll = [];
+  var seen = {};
+  rows.forEach(function (r) {
+    var t = boxOpenTime_(r);
+    if (!t || seen[t]) return;
+    seen[t] = true;
+    (/^状態:/.test(String(r['値'] || '').trim()) ? byPoll : byHook).push(t);
+  });
+  return byHook.length ? byHook : byPoll.slice(0, 1);
+}
+
+/**
  * 時刻（HH:mm）を、朝・昼・夕・夜の区分（0〜3）にする。
  * @param {string} hhmm 時刻
  * @return {number} 0=朝 1=昼 2=夕 3=夜
@@ -6833,12 +6856,11 @@ function buildDailyRows_() {
     if (!date) return;
     var key = date + '\t' + code;
     var d = days[key];
-    if (!d) d = days[key] = { date: date, code: code, times: [], seen: {}, human: 0, estimated: 0 };
+    if (!d) d = days[key] = { date: date, code: code, box: [], times: [], human: 0, estimated: 0 };
 
     var type = String(r['対象種別']);
     if (type === 'raw_switchbot' && String(r['項目名']) === '服薬') {
-      var t = boxOpenTime_(r);
-      if (t && !d.seen[t]) { d.seen[t] = true; d.times.push(t); }
+      d.box.push(r);
     } else if (type === 'support') {
       if (String(r['確度']) === CERTAINTY.ESTIMATED) d.estimated++;
       else if (autoIds.indexOf(String(r['取込元'])) < 0) d.human++;
@@ -6846,7 +6868,10 @@ function buildDailyRows_() {
   });
 
   var now = nowStr_();
-  return Object.keys(days).map(function (k) { return days[k]; })
+  return Object.keys(days).map(function (k) {
+    days[k].times = boxOpenTimes_(days[k].box);
+    return days[k];
+  })
     .filter(function (d) { return d.times.length || d.human || d.estimated; })
     .sort(function (a, b) {
       return a.date === b.date ? (a.code < b.code ? -1 : 1) : (a.date < b.date ? 1 : -1);
@@ -9505,7 +9530,7 @@ function menuSelfTest_() {
 // ============================================================================
 
 /** この全部入りファイルに入っているはずの関数名 @type {Array.<string>} */
-var BUNDLE_FUNCTIONS = ["activeStaffByLineId_","addDays_","addMissingHeaders_","addUser","addUsersBulk","alreadyRanByTrigger_","answerChoice_","apiFills_","apiPing_","apiUsers_","appendRow","applyCorrection_","archiveOldRows","archiveSheet_","askCorrection_","askPriority_","batchElapsedSec_","book_","boxOpenTime_","buildDailyRows_","buildDate_","buildMonthlyRows_","buildQuestion_","buildReviewText_","buildStatusText_","cancelSiblingTasks_","catchUpAutoFill_","certaintyOf_","checkApiStep_","checkAskStep_","checkBatchesRan_","checkBattery_","checkById_","checkConsistency","checkConsistencyBody_","checkDevices_","checkDriveStep_","checkLearning_","checkLineStep_","checkSecretsStep_","checkSecrets_","checkSetup","checkSheetSize_","checkSheetsStep_","checkSiteNames_","checkSlowBatch_","checkSourcesAlive_","checkStaffLinked_","checkStuckQueue_","checkTestMode_","checkTriggersStep_","checkTriggers_","checkWebhookArriving_","checkWebhookTest_","checkWriteStep_","cleanupSelfTest_","clearSettingCache","countAutoConfirmed_","countAutoFilled_","countDailyAccumulation_","countNeedsReview_","createAndSendSet","currentHour_","dailyBackup","dailyBackupBody_","dayOfWeek_","daySlot_","daysBetween_","decideStage_","deleteRowsWhere_","describeStatus_","describeWebhook_","detectDayRow_","detectGaps","detectHeader_","deviceLabel_","disablePhase2","dispatchPendingGaps_","displayName_","doGet","doPost","effectBySourceLines_","effectLines_","effectStats_","enablePhase2","enabledCheckCount_","ensureArchiveSheet_","ensureRestoreGuide_","ensureSheet_","escalationStaff_","excerptAround_","excludeAlreadyAsked_","expandChoices_","exportDiagnostics","fillNightStaffFromShift_","fillPlaceholders_","fillSourceOf_","findRow","findRows","findStaleGaps_","finishTurn_","flushQueue","forSiteOf_","formatMd_","getOrCreateFolder_","getSetting","getSettingNum","guessRole_","handleAlertFeedback_","handleAnswer_","handleApiGet_","handleEvent_","handleMenuWord_","handleNote_","hoursBetween_","hoursSince_","importShiftText","includesReask_","ingestObservations_","ingestSwitchbotWebhook_","initSheets","installTriggers","invalidateCache_","isDeadBattery_","isFirstDigestOfMonth_","isMonthEnd_","isNightKind_","isOfficeStaff_","isQuietHours_","isRehearsal_","isRestKind_","isSiteWord_","isTrue_","isUserCode_","issueRegistrationCode","jsonOut_","lastPolledValue_","learnFromAnswer_","learnKey_","learnLabel_","learnObserve_","learnRow_","learnSpotCheckDue_","learnStage_","learnSummaryLines_","limitAsks_","lineFetch_","lineToken_","listUsers","logError","logInfo","logStart","logWarn","lowBatteryDevices_","makeRegistrationCode_","makeSecret_","markImported_","markReviewed_","matchStaffByName_","median_","menuAddUser_","menuAddUsersBulk_","menuCheckSetup_","menuDiagnostics_","menuDisablePhase2_","menuEmptyReason_","menuEnableAllSupport_","menuEnablePhase2_","menuGoLive_","menuGoTest_","menuImportShift_","menuIssueCode_","menuListUsers_","menuMonthlyReport_","menuNightShift_","menuQueryWebhook_","menuQuickStart_","menuRebuildDaily_","menuRehearseShift_","menuRotateWebhookSecret_","menuSelfTest_","menuSetSecrets_","menuSetSwitchbot_","menuSetWebappUrl_","menuTestSwitchbotWebhook_","menuVerifyPaste_","monthDays_","monthlyReport","morningBatch","msgButtons_","msgQuickReply_","msgText_","needsPlanDetection_","nextGapId_","nextMonthStr_","nextSeqId_","nextUserCode_","nightBatch","nightBatchNow","nightSendPlan_","nightShiftReport_","nightShiftStaff_","nightStaffNameOf_","notifyContradictions_","nowStr_","offerCorrection_","onFollow_","onOpen","onPostback_","onTextBody_","onText_","padTwo_","parseHour_","parseMappedRow_","parseMatrixRow_","parsePositionalRow_","parseShiftDate_","parseShiftText_","pendingGaps_","previousMonth_","pushRaw_","quickStart","ratePct_","readTable","readTableFromSheet_","rebuildDailySummary","recentAnswers_","recordFill_","referenceLogText_","registerGaps","registerGapsBody_","rehearseShiftRequest","rememberBattery_","removeDefaultSheet_","reopenRecord_","replyRaw_","resolveAssignees_","resolveShiftSite_","retireUser","rotateBackups_","rotateWebhookSecret","ruleR01_","ruleR02_","ruleR04_","ruleR05_","runAutoFill","runAutoFillBody_","safely_","sameWebhookExists_","saveReport_","saveShift_","saveSummary_","scanAlerts_","seedChecks_","seedSettings_","seedStaff_","selfCheck","selfCheckBody_","selfTest","selfTestBody_","sendMonthlySummary_","sendNextInSet_","sendToEscalationStaff","sendToStaff","setDisplayName_","setSecrets","setSetting_","setSwitchbotSecrets","setTestMode","sheetToCsv_","sheet_","shiftResultText_","siteOfStaffToday_","siteOfTarget_","sourceSilentMessage_","splitCells_","staffById_","staffByLineId_","startBatchClock_","statusKeys_","summarizeBoxOpens_","supersedeEstimate_","suspectSide_","switchbotFetch_","switchbotHeaders_","switchbotPoll","switchbotQueryWebhook","switchbotSetupWebhook","switchbotSyncDevices","testModeNoticeDue_","toDateStr_","toDateTimeStr_","todayStr_","truncate_","tryRegisterByCode_","updateRow","validateSignature_","verifyApiKey_","verifyPaste","verifyRequest_","webhookUrl_","weeklyDigest","withLock_","withinBatchBudget_","writeAutoFill_","writeLog","writeMonthlySheet_"];
+var BUNDLE_FUNCTIONS = ["activeStaffByLineId_","addDays_","addMissingHeaders_","addUser","addUsersBulk","alreadyRanByTrigger_","answerChoice_","apiFills_","apiPing_","apiUsers_","appendRow","applyCorrection_","archiveOldRows","archiveSheet_","askCorrection_","askPriority_","batchElapsedSec_","book_","boxOpenTime_","boxOpenTimes_","buildDailyRows_","buildDate_","buildMonthlyRows_","buildQuestion_","buildReviewText_","buildStatusText_","cancelSiblingTasks_","catchUpAutoFill_","certaintyOf_","checkApiStep_","checkAskStep_","checkBatchesRan_","checkBattery_","checkById_","checkConsistency","checkConsistencyBody_","checkDevices_","checkDriveStep_","checkLearning_","checkLineStep_","checkSecretsStep_","checkSecrets_","checkSetup","checkSheetSize_","checkSheetsStep_","checkSiteNames_","checkSlowBatch_","checkSourcesAlive_","checkStaffLinked_","checkStuckQueue_","checkTestMode_","checkTriggersStep_","checkTriggers_","checkWebhookArriving_","checkWebhookTest_","checkWriteStep_","cleanupSelfTest_","clearSettingCache","countAutoConfirmed_","countAutoFilled_","countDailyAccumulation_","countNeedsReview_","createAndSendSet","currentHour_","dailyBackup","dailyBackupBody_","dayOfWeek_","daySlot_","daysBetween_","decideStage_","deleteRowsWhere_","describeStatus_","describeWebhook_","detectDayRow_","detectGaps","detectHeader_","deviceLabel_","disablePhase2","dispatchPendingGaps_","displayName_","doGet","doPost","effectBySourceLines_","effectLines_","effectStats_","enablePhase2","enabledCheckCount_","ensureArchiveSheet_","ensureRestoreGuide_","ensureSheet_","escalationStaff_","excerptAround_","excludeAlreadyAsked_","expandChoices_","exportDiagnostics","fillNightStaffFromShift_","fillPlaceholders_","fillSourceOf_","findRow","findRows","findStaleGaps_","finishTurn_","flushQueue","forSiteOf_","formatMd_","getOrCreateFolder_","getSetting","getSettingNum","guessRole_","handleAlertFeedback_","handleAnswer_","handleApiGet_","handleEvent_","handleMenuWord_","handleNote_","hoursBetween_","hoursSince_","importShiftText","includesReask_","ingestObservations_","ingestSwitchbotWebhook_","initSheets","installTriggers","invalidateCache_","isDeadBattery_","isFirstDigestOfMonth_","isMonthEnd_","isNightKind_","isOfficeStaff_","isQuietHours_","isRehearsal_","isRestKind_","isSiteWord_","isTrue_","isUserCode_","issueRegistrationCode","jsonOut_","lastPolledValue_","learnFromAnswer_","learnKey_","learnLabel_","learnObserve_","learnRow_","learnSpotCheckDue_","learnStage_","learnSummaryLines_","limitAsks_","lineFetch_","lineToken_","listUsers","logError","logInfo","logStart","logWarn","lowBatteryDevices_","makeRegistrationCode_","makeSecret_","markImported_","markReviewed_","matchStaffByName_","median_","menuAddUser_","menuAddUsersBulk_","menuCheckSetup_","menuDiagnostics_","menuDisablePhase2_","menuEmptyReason_","menuEnableAllSupport_","menuEnablePhase2_","menuGoLive_","menuGoTest_","menuImportShift_","menuIssueCode_","menuListUsers_","menuMonthlyReport_","menuNightShift_","menuQueryWebhook_","menuQuickStart_","menuRebuildDaily_","menuRehearseShift_","menuRotateWebhookSecret_","menuSelfTest_","menuSetSecrets_","menuSetSwitchbot_","menuSetWebappUrl_","menuTestSwitchbotWebhook_","menuVerifyPaste_","monthDays_","monthlyReport","morningBatch","msgButtons_","msgQuickReply_","msgText_","needsPlanDetection_","nextGapId_","nextMonthStr_","nextSeqId_","nextUserCode_","nightBatch","nightBatchNow","nightSendPlan_","nightShiftReport_","nightShiftStaff_","nightStaffNameOf_","notifyContradictions_","nowStr_","offerCorrection_","onFollow_","onOpen","onPostback_","onTextBody_","onText_","padTwo_","parseHour_","parseMappedRow_","parseMatrixRow_","parsePositionalRow_","parseShiftDate_","parseShiftText_","pendingGaps_","previousMonth_","pushRaw_","quickStart","ratePct_","readTable","readTableFromSheet_","rebuildDailySummary","recentAnswers_","recordFill_","referenceLogText_","registerGaps","registerGapsBody_","rehearseShiftRequest","rememberBattery_","removeDefaultSheet_","reopenRecord_","replyRaw_","resolveAssignees_","resolveShiftSite_","retireUser","rotateBackups_","rotateWebhookSecret","ruleR01_","ruleR02_","ruleR04_","ruleR05_","runAutoFill","runAutoFillBody_","safely_","sameWebhookExists_","saveReport_","saveShift_","saveSummary_","scanAlerts_","seedChecks_","seedSettings_","seedStaff_","selfCheck","selfCheckBody_","selfTest","selfTestBody_","sendMonthlySummary_","sendNextInSet_","sendToEscalationStaff","sendToStaff","setDisplayName_","setSecrets","setSetting_","setSwitchbotSecrets","setTestMode","sheetToCsv_","sheet_","shiftResultText_","siteOfStaffToday_","siteOfTarget_","sourceSilentMessage_","splitCells_","staffById_","staffByLineId_","startBatchClock_","statusKeys_","summarizeBoxOpens_","supersedeEstimate_","suspectSide_","switchbotFetch_","switchbotHeaders_","switchbotPoll","switchbotQueryWebhook","switchbotSetupWebhook","switchbotSyncDevices","testModeNoticeDue_","toDateStr_","toDateTimeStr_","todayStr_","truncate_","tryRegisterByCode_","updateRow","validateSignature_","verifyApiKey_","verifyPaste","verifyRequest_","webhookUrl_","weeklyDigest","withLock_","withinBatchBudget_","writeAutoFill_","writeLog","writeMonthlySheet_"];
 
 /** 収録ファイル数 @type {number} */
 var BUNDLE_FILE_COUNT = 27;
