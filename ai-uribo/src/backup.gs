@@ -14,10 +14,13 @@
  * 日次バックアップを実行する。
  * @return {string} 実行サマリ
  */
-function dailyBackup() {
+function dailyBackup(e) {
   var proc = 'dailyBackup';
   // 書き込みの途中でCSVを吐くと中途半端な状態が残るため、他の処理と直列化する
-  return withLock_(proc, 120000, function () { return dailyBackupBody_(proc); },
+  return withLock_(proc, 120000, function () {
+    if (alreadyRanByTrigger_(proc, e, todayStr_())) return '本日は実行済みのためスキップ';
+    return dailyBackupBody_(proc);
+  },
     function () { return '他の処理が実行中のためスキップ'; });
 }
 

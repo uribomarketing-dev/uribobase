@@ -27,8 +27,13 @@ function monthlyReport(yyyymm) {
   var proc = 'monthlyReport';
   return withLock_(proc, BATCH_LOCK_WAIT_MS, function () {
     try {
+      if (alreadyRanByTrigger_(proc, yyyymm, todayStr_())) return '本日は実行済みのためスキップ';
       logStart(proc);
-      var month = String(yyyymm || '').trim() || previousMonth_();
+      // 時刻トリガーから呼ばれると、引数には対象月ではなくトリガーの情報（オブジェクト）が入る。
+      // それをそのまま文字にすると「[object Object]」になり、月次_[object Object] という
+      // シートができていた（2026-09〜12の月次まとめは、すべてこの名前で上書きされていた）
+      var month = (typeof yyyymm === 'string' ? yyyymm.trim() : '') || previousMonth_();
+      if (!/^\d{4}-\d{2}$/.test(month)) return '対象月は YYYY-MM の形で指定してください（受け取った値：' + month + '）';
       var days = monthDays_(month);
       var rows = buildMonthlyRows_(month, days);
       writeMonthlySheet_(month, rows);

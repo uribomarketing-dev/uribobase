@@ -397,6 +397,7 @@ function onOpen() {
     .addItem('夜の確認セットを今すぐ実行', 'nightBatchNow')
     .addItem('週次ダイジェストを今すぐ実行', 'weeklyDigest')
     .addItem('月次まとめを作る（監査用）', 'menuMonthlyReport_')
+    .addItem('日次まとめを作り直す（利用者×日の一覧）', 'menuRebuildDaily_')
     .addItem('バックアップを今すぐ実行', 'dailyBackup')
     .addItem('自己点検を今すぐ実行', 'selfCheck')
     .addItem('古い行を保管シートへ移す', 'archiveOldRows')

@@ -160,8 +160,11 @@ function sendToStaff(staffId, messages, opts) {
 
   var body = JSON.stringify(messages);
 
-  // テストモード中は実際には送らない（設定作業中に現場へ誤送信しないため）
-  if (isTrue_(getSetting('test_mode', 'FALSE'))) {
+  // テストモード中は実際には送らない（設定作業中に現場へ誤送信しないため）。
+  // ただし「システムが止まっている」という社員あての知らせだけは通す（evenInTestMode）。
+  // これを止めてしまうと、テストモードの解除忘れそのものを誰にも伝えられない
+  // （2026-09-21〜12-19の約3か月、毎朝の「要対応8件」が記録されるだけで誰にも届かなかった）
+  if (isTrue_(getSetting('test_mode', 'FALSE')) && !opts.evenInTestMode) {
     if (opts.taskRowNumber) {
       updateRow(SHEETS.TASK, opts.taskRowNumber, {
         '送信本文': body, '送信状態': SEND_STATUS.TEST, '送信日時': nowStr_()
@@ -233,11 +236,12 @@ function sendToStaff(staffId, messages, opts) {
  * @param {string} label ログ用の名称
  * @return {number} 送信できた人数
  */
-function sendToEscalationStaff(messages, label) {
+function sendToEscalationStaff(messages, label, opts) {
   var n = 0;
+  var evenInTestMode = !!(opts && opts.evenInTestMode);
   escalationStaff_().forEach(function (s) {
     var r = safely_(label, function () {
-      return sendToStaff(s['staff_id'], messages, { label: label });
+      return sendToStaff(s['staff_id'], messages, { label: label, evenInTestMode: evenInTestMode });
     }, { ok: false });
     if (r && r.ok) n++;
   });

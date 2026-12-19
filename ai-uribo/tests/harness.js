@@ -2361,6 +2361,175 @@ run(`(function(){
   clearSettingCache();
 })()`);
 
+console.log('\n=== T41 人が何もしなくても、センサーの記録が毎日積み上がる ===');
+// 2026-12-19に台帳を調べたところ、薬箱の開閉は4か月で2,236件届いていたのに、
+// 記録（S7）になっていたのは0件だった。利用者ごとの許可（服薬自動）が全員OFFで、
+// 生ログのまま貯まっていただけ。しかも許可をONにすると、今度は「閉じている」という
+// 定時確認の行まで「開放を検知」と読んでしまい、開けていない日に嘘の記録ができる作りだった。
+const D41 = run('addDays_(todayStr_(),-9)');
+run(`(function(){
+  [['ACC01',false],['ACC02',false],['ACC03',true]].forEach(function(p){
+    appendRow(SHEETS.USER,{user_code:p[0],拠点:'玉里',自動ログ対応:false,服薬自動:p[1],在否自動:false,日中自動:false,有効:true});
+  });
+  var n=0;
+  function raw(code,value,src,at){
+    appendRow(SHEETS.LOG_IMPORT,{log_id:'ACC'+(++n),発生日:'${D41}',対象種別:'raw_switchbot',対象:code,項目名:'服薬',
+      値:value,取込元:src,取込日時:'${D41} '+at});
+  }
+  // ACC01：朝と夕に開けた（通知）。同じ分に定時確認も「開いている」を返した
+  raw('ACC01','状態:close','switchbot-poll:D1','0:18');
+  raw('ACC01','開閉：open（07:42）','switchbot-webhook:D1','7:42');
+  raw('ACC01','開閉：close（07:43）','switchbot-webhook:D1','7:43');
+  raw('ACC01','開閉：open（18:25）','switchbot-webhook:D1','18:25');
+  raw('ACC01','状態:open','switchbot-poll:D1','18:25');
+  // ACC02：一度も開けていない（閉じている・開いたまま、だけが届いた）
+  raw('ACC02','状態:close','switchbot-poll:D2','0:18');
+  raw('ACC02','状態:timeOutNotClose','switchbot-poll:D2','9:18');
+  raw('ACC02','開閉：close（12:00）','switchbot-webhook:D2','12:00');
+  // ACC03：服薬自動がONの人
+  raw('ACC03','開閉：open（08:05）','switchbot-webhook:D3','8:05');
+})()`);
+const acc = run(`runAutoFill('${D41}')`);
+const accLogs = rows('LOG_IMPORT').filter(l => toStr(l.発生日) === D41 && String(l.対象種別) === 'support');
+const acc01 = accLogs.filter(l => l.対象 === 'ACC01');
+check('許可（服薬自動）がOFFでも、開いた事実は記録になる',
+  acc01.length === 1 && acc01[0].項目名 === '服薬ボックス開放' && String(acc01[0].確度) === '確定', acc01);
+check('1日に何度開けても1件。回数と時刻が残る',
+  String(acc01[0] && acc01[0].値).indexOf('2回（07:42・18:25）') >= 0, acc01[0] && acc01[0].値);
+check('許可がOFFの人には「服薬したとみられる」という推定を書かない',
+  !accLogs.some(l => l.対象 === 'ACC01' && l.項目名 === '服薬確認'), accLogs.map(l => l.対象 + ':' + l.項目名));
+check('開けていない日に「開放」と記録しない（閉じている・開いたままは数えない）',
+  !accLogs.some(l => l.対象 === 'ACC02'), accLogs.filter(l => l.対象 === 'ACC02'));
+check('許可がONの人は、これまでどおり推定も入り要精査が付く',
+  accLogs.some(l => l.対象 === 'ACC03' && l.項目名 === '服薬確認' && String(l.確度) === '推定')
+    && rows('FILL').some(f => f.対象 === 'ACC03' && f.項目名 === '服薬確認' && isTrueLike(f.要精査)), accLogs.filter(l => l.対象 === 'ACC03'));
+const accAgain = run(`runAutoFill('${D41}')`);
+check('同じ日をもう一度処理しても、記録は増えない', accAgain.filled === 0, accAgain);
+
+// 過去ぶんに追いつく：朝のバッチは前日しか見ないので、放っておくと古い生ログは永久に記録にならない
+const D41b = run('addDays_(todayStr_(),-7)');
+const D41c = run('addDays_(todayStr_(),-5)');
+run(`(function(){
+  appendRow(SHEETS.LOG_IMPORT,{log_id:'ACCB1',発生日:'${D41b}',対象種別:'raw_switchbot',対象:'ACC01',項目名:'服薬',
+    値:'開閉：open（06:30）',取込元:'switchbot-webhook:D1',取込日時:'${D41b} 6:30'});
+  appendRow(SHEETS.LOG_IMPORT,{log_id:'ACCC1',発生日:'${D41c}',対象種別:'raw_switchbot',対象:'ACC01',項目名:'服薬',
+    値:'開閉：open（21:10）',取込元:'switchbot-webhook:D1',取込日時:'${D41c} 21:10'});
+  PropertiesService.getScriptProperties().deleteProperty('AUTOFILL_DONE_UNTIL');
+})()`);
+const yesterday41 = run('addDays_(todayStr_(),-1)');
+const caught = run(`catchUpAutoFill_('${yesterday41}')`);
+const supportOn = d => rows('LOG_IMPORT').filter(l => toStr(l.発生日) === d && l.対象 === 'ACC01' && l.項目名 === '服薬ボックス開放');
+check('前日より前の、まだ記録にしていない日を自分で埋める',
+  supportOn(D41b).length === 1 && supportOn(D41c).length === 1, caught);
+check('どこまで済んだかを覚えていて、残りが無いことを返す',
+  caught.remaining === 0 && props.AUTOFILL_DONE_UNTIL >= D41c, [caught, props.AUTOFILL_DONE_UNTIL]);
+const caught2 = run(`catchUpAutoFill_('${yesterday41}')`);
+check('もう一度呼んでも、済んだ日はやり直さない', caught2.days === 0 && supportOn(D41b).length === 1, caught2);
+
+// 日次まとめ：利用者×日の一覧
+const dailyMsg = String(run('rebuildDailySummary()'));
+const dailySheet = book.getSheetByName('S14_日次まとめ');
+const dailyRows = dailySheet ? dailySheet.data.slice(1).filter(r => r[0]) : [];
+const row01 = dailyRows.find(r => r[0] === D41 && r[2] === 'ACC01');
+check('日次まとめに、利用者ごと・1日ごとの行ができる', !!row01, dailyMsg);
+check('開けた回数と、朝・夕の印、時刻が入る',
+  row01 && row01[3] === 2 && row01[4] === '○' && row01[5] === '' && row01[6] === '○' && row01[8] === '07:42・18:25', row01);
+check('開けていない人の行は作らない（0行を並べて埋まっているように見せない）',
+  !dailyRows.some(r => r[0] === D41 && r[2] === 'ACC02'), dailyRows.filter(r => r[2] === 'ACC02'));
+check('夜の時間帯（20時〜翌5時）に開けた分は「夜」に付く',
+  (dailyRows.find(r => r[0] === D41c && r[2] === 'ACC01') || [])[7] === '○', dailyRows.find(r => r[0] === D41c));
+check('新しい日が上に来る', dailyRows.length > 1 && dailyRows[0][0] >= dailyRows[dailyRows.length - 1][0],
+  dailyRows.map(r => r[0]));
+check('日次まとめに氏名が入らない（利用者コードだけ）',
+  JSON.stringify(dailySheet.data).indexOf('山田') < 0 && dailyRows.every(r => /^[A-Z0-9]+$/.test(String(r[2]))),
+  dailyRows.map(r => r[2]));
+// S4から保管へ移された古い日は、もう作り直せない。消えてはいけない
+run(`(function(){
+  var sh=book_().getSheetByName('S14_日次まとめ');
+  sh.appendRow(['2020-01-01','玉里','ACC01',3,'○','','○','','07:00・18:00・18:30',0,0,'2020-01-02 10:00']);
+})()`);
+run('rebuildDailySummary()');
+check('S4から保管へ移った古い日の行は、作り直しても消えない',
+  book.getSheetByName('S14_日次まとめ').data.some(r => r[0] === '2020-01-01'));
+check('作り直しても行が二重にならない',
+  book.getSheetByName('S14_日次まとめ').data.filter(r => r[0] === D41 && r[2] === 'ACC01').length === 1);
+const accWeek = run(`countDailyAccumulation_('${D41}','${yesterday41}')`);
+check('積み上がった量を数えられる（週次ダイジェスト用）', accWeek.days >= 3 && accWeek.opens >= 4, accWeek);
+pushes.length = 0;
+run('weeklyDigest()');
+check('週次ダイジェストに「今週積み上がった記録」が数字で出る',
+  JSON.stringify(pushes).indexOf('今週積み上がった記録') > 0, JSON.stringify(pushes).substring(0, 300));
+
+console.log('\n=== T42 止まっていることが、人に届く ===');
+// 2026-09-21〜12-19の約3か月、テストモードがONのままだった。自己点検は毎朝
+// 「テストモードがONのままです」を検出していたが、その知らせ自体がテストモードで
+// 止められていたので、誰にも届かなかった。
+run(`setSetting_('test_mode','TRUE')`);
+run(`(function(){
+  PropertiesService.getScriptProperties().deleteProperty('SELFCHECK_REAL_NOTICE_ON');
+  for (var i=0;i<25;i++) appendRow(SHEETS.TASK,{task_id:'TSTM'+i,送信先staff_id:'STF001',送信本文:'x',送信状態:SEND_STATUS.TEST,送信日時:nowStr_(),作成日時:nowStr_()});
+})()`);
+clearCache();
+pushes.length = 0;
+run('selfCheck()');
+const realNotice = JSON.stringify(pushes);
+check('テストモード中でも、自己点検の知らせは社員へ実際に届く',
+  pushes.length >= 1 && realNotice.indexOf('自己点検') > 0, pushes.length);
+check('テストモードのままだと書いてある', realNotice.indexOf('テストモードがONのまま') > 0
+  && realNotice.indexOf('ふだんのLINEは1通も送られていません') > 0, realNotice.substring(0, 300));
+clearCache();
+pushes.length = 0;
+run('selfCheck()');
+check('毎日は送らない（週に1回だけ）', pushes.length === 0, pushes.length);
+run(`PropertiesService.getScriptProperties().setProperty('SELFCHECK_REAL_NOTICE_ON', addDays_(todayStr_(),-7))`);
+clearCache();
+pushes.length = 0;
+run('selfCheck()');
+check('1週間たっても直っていなければ、もう一度届く', pushes.length >= 1, pushes.length);
+pushes.length = 0;
+run(`sendToEscalationStaff([msgText_('ふつうの質問')], 't42')`);
+check('テストモード中、ふつうの送信は今までどおり止まる', pushes.length === 0, pushes.length);
+run(`setSetting_('test_mode','FALSE')`);
+run(`(function(){
+  findRows(SHEETS.TASK,function(r){return String(r['task_id']).indexOf('TSTM')===0;})
+    .forEach(function(r){ updateRow(SHEETS.TASK,r._row,{'送信状態':SEND_STATUS.SENT}); });
+})()`);
+
+console.log('\n=== T43 同じ処理が二重に動いても、仕事は1回 ===');
+// トリガーは設定した人のGoogleアカウントに付く。別のアカウントで設定し直すと
+// 前の分は消せず、同じ処理が2本ずつ動く（2026-12、朝の確認が10:23と10:42に動いていた）。
+run(`PropertiesService.getScriptProperties().deleteProperty('RAN_morningBatch')`);
+const trig = JSON.stringify({ triggerUid: '123', authMode: 'FULL' });
+const firstRun = String(run(`morningBatch(${trig})`));
+const secondRun = String(run(`morningBatch(${trig})`));
+check('トリガーからの1本目はふつうに動く', firstRun.indexOf('自動充足') >= 0, firstRun);
+check('同じ日の2本目は何もしないで終わる', secondRun.indexOf('実行済み') >= 0, secondRun);
+check('二重に設定されていることを実行ログに残す',
+  rows('RUN_LOG').some(r => r.処理名 === 'morningBatch' && String(r.詳細).indexOf('トリガーが二重') >= 0));
+check('メニューや手動での実行は、何度でもできる', String(run('morningBatch()')).indexOf('自動充足') >= 0);
+
+// 月次まとめ：トリガーから呼ばれると、引数に対象月ではなくトリガーの情報が入る
+run(`PropertiesService.getScriptProperties().deleteProperty('RAN_monthlyReport')`);
+const monthlyByTrigger = String(run(`monthlyReport(${trig})`));
+check('トリガーから呼ばれても、先月分として作る（月次_[object Object] を作らない）',
+  !book.getSheetByName('月次_[object Object]') && /^\d{4}-\d{2} の月次まとめ/.test(monthlyByTrigger), monthlyByTrigger);
+check('おかしな対象月は受け付けない', String(run(`monthlyReport('12月')`)).indexOf('YYYY-MM') > 0);
+
+console.log('\n=== T44 台帳に載っていない機器の通知が、薬箱の通知をじゃましない ===');
+// 2026-12、台帳に無い2台（照明など）から1日50〜140件の通知が届き、1件ごとに
+// 台帳の鍵を取っていた。同じ時期に薬箱の記録が途絶えている。
+const logCountBefore = rows('RUN_LOG').filter(r => String(r.詳細).indexOf('未登録の機器からの通知: AABBCCDDEEFF') >= 0).length;
+clearCache();
+const unknownHook44 = { eventType: 'changeReport', eventVersion: '1', context: { deviceType: 'WoBulb', deviceMac: 'AABBCCDDEEFF', powerState: 'ON' } };
+for (let i = 0; i < 5; i++) postBody(unknownHook44);
+const logCountAfter = rows('RUN_LOG').filter(r => String(r.詳細).indexOf('未登録の機器からの通知: AABBCCDDEEFF') >= 0).length;
+check('未登録の機器の警告は、続けて届いても1回だけ記録する', logCountAfter - logCountBefore === 1, logCountAfter - logCountBefore);
+check('未登録の機器の通知は記録にならない',
+  !rows('LOG_IMPORT').some(l => String(l.取込元).indexOf('AABBCCDDEEFF') >= 0));
+check('実行ログに機器名（利用者の苗字が入りうる）を書かない',
+  run(`deviceLabel_({deviceName:'山田様　薬箱',用途種別:'服薬ボックス',対象user_code:'U001',deviceId:'B0E9FE53C6DA'})`) === '服薬ボックス（U001）'
+    && run(`deviceLabel_({deviceName:'山田様　薬箱',用途種別:'服薬ボックス',deviceId:'B0E9FE53C6DA'})`) === '服薬ボックス（…C6DA）');
+
 console.log('\n=== T18 GAS貼り付け用の全部入りファイル ===');
 // 1万行のコピーは静かに切れる。切れたまま動くのがいちばん厄介なので、
 // 貼った本人がその場で気づけるかを確かめる

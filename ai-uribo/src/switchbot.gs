@@ -168,7 +168,7 @@ function switchbotPoll() {
   var fetched = devices.map(function (d) {
     return {
       dev: d,
-      st: safely_(proc + ':' + d['deviceName'], function () {
+      st: safely_(proc + ':' + deviceLabel_(d), function () {
         return switchbotFetch_('/devices/' + encodeURIComponent(String(d['deviceId'])) + '/status');
       }, null)
     };
@@ -184,8 +184,8 @@ function switchbotPoll() {
     fetched.forEach(function (f) {
       var d = f.dev;
       var st = f.st;
-      safely_(proc + ':' + d['deviceName'], function () {
-        if (!st) { unreadable.push(String(d['deviceName']) + '（応答なし）'); return; }
+      safely_(proc + ':' + deviceLabel_(d), function () {
+        if (!st) { unreadable.push(deviceLabel_(d) + '（応答なし）'); return; }
         var role = SWITCHBOT_ROLES[String(d['用途種別'])];
         if (!role) return;
 
@@ -196,14 +196,14 @@ function switchbotPoll() {
         // ただ測れていないだけ。これを材料にすると、夜勤の巡回を
         // 「していない」と読み違えたまま静かに記録が歪む。
         if (isDeadBattery_(st.battery)) {
-          skippedDead.push(String(d['deviceName']) + '（電池' + st.battery + '%）');
+          skippedDead.push(deviceLabel_(d) + '（電池' + st.battery + '%）');
           return;
         }
 
         var value = describeStatus_(String(d['用途種別']), st);
         if (!value) {
           // 黙って捨てない。何が返ってきたのかを残さないと、原因にたどり着けない
-          unreadable.push(String(d['deviceName']) + '（読めた項目：' + statusKeys_(st) + '）');
+          unreadable.push(deviceLabel_(d) + '（読めた項目：' + statusKeys_(st) + '）');
           return;
         }
 
@@ -439,23 +439,34 @@ function ingestSwitchbotWebhook_(body) {
   var mac = String(ctx.deviceMac || '');
   if (!mac) return 0;
 
-  return withLock_(proc, 60000, function () {
-    // deviceMac から機器を探す（S12でMACを埋めていない場合は deviceId でも照合）
-    var dev = findRow(SHEETS.DEVICE, function (r) {
-      var m = String(r['deviceMac'] || '').replace(/:/g, '').toUpperCase();
-      return m && m === mac.replace(/:/g, '').toUpperCase();
-    }) || findRow(SHEETS.DEVICE, function (r) {
-      return String(r['deviceId'] || '').replace(/:/g, '').toUpperCase() === mac.replace(/:/g, '').toUpperCase();
-    });
+  // 「この通知は記録するものか」は、鍵を取る前に読むだけで決める。
+  // 台帳に載っていない機器（照明・掃除機など）からも通知は昼夜を問わず届く。
+  // その1件ごとに鍵を取っていると、同じ瞬間に届いた薬箱の通知が鍵待ちで捨てられる
+  // （2026-12には未登録2台から1日50〜140件届き、同じ時期に薬箱の記録が途絶えた）
+  var key = mac.replace(/:/g, '').toUpperCase();
+  var dev = findRow(SHEETS.DEVICE, function (r) {
+    var m = String(r['deviceMac'] || '').replace(/:/g, '').toUpperCase();
+    return m && m === key;
+  }) || findRow(SHEETS.DEVICE, function (r) {
+    return String(r['deviceId'] || '').replace(/:/g, '').toUpperCase() === key;
+  });
 
-    if (!dev) {
-      logWarn(proc, '未登録の機器からの通知: ' + mac + '（S12_機器マスタにMACを登録してください）');
-      return 0;
+  if (!dev) {
+    // 同じ警告で実行ログを埋めない（1台につき6時間に1回）。埋まると本当の異常が読めなくなる
+    var cache = CacheService.getScriptCache();
+    if (!cache.get('sb_unknown_' + key)) {
+      cache.put('sb_unknown_' + key, '1', 21600);
+      logWarn(proc, '未登録の機器からの通知: ' + mac + '（S12_機器マスタにMACを登録してください。'
+        + '同じ機器の警告は6時間に1回だけ記録します）');
     }
-    if (!isTrue_(dev['有効'])) return 0;
+    return 0;
+  }
+  if (!isTrue_(dev['有効'])) return 0;
 
-    var role = SWITCHBOT_ROLES[String(dev['用途種別'])];
-    if (!role) return 0;
+  var role = SWITCHBOT_ROLES[String(dev['用途種別'])];
+  if (!role) return 0;
+
+  return withLock_(proc, 60000, function () {
 
     // 夜間の検知は項目名を分けておく（夜間巡回・就寝確認の材料にするため）
     var hour = parseInt(Utilities.formatDate(new Date(), TZ, 'H'), 10);
@@ -477,7 +488,7 @@ function ingestSwitchbotWebhook_(body) {
     // もう一度送ってくることがある（実際に「開閉：open（10:55）」が2行入っていた）。
     // 同じ機器・同じ分・同じ内容なら、それは同じ出来事とみなす。
     if (sameWebhookExists_(srcId, eventDate, value)) {
-      logInfo(proc, String(dev['deviceName']) + ' の通知は同じものが既にあるため記録しません');
+      logInfo(proc, deviceLabel_(dev) + ' の通知は同じものが既にあるため記録しません');
       return 0;
     }
 
@@ -491,7 +502,7 @@ function ingestSwitchbotWebhook_(body) {
       '取込元': srcId,
       '取込日時': nowStr_()
     });
-    logInfo(proc, String(dev['deviceName']) + ' の通知を記録');
+    logInfo(proc, deviceLabel_(dev) + ' の通知を記録');
 
     // 漏水は待てないので即通知
     if (String(dev['用途種別']) === '漏水' && Number(ctx.detectionState) === 1) {
@@ -500,6 +511,22 @@ function ingestSwitchbotWebhook_(body) {
     }
     return 1;
   }, function () { return 0; });
+}
+
+/**
+ * 機器を、実行ログに書いてよい呼び名にする。
+ *
+ * SwitchBotアプリで付けた機器名には、利用者の苗字が入っていることが多い
+ * （「◯◯様　薬箱」など）。それをそのまま実行ログに書くと、氏名を載せない約束の
+ * 台帳に氏名が残る。ログには「用途（利用者コード）」で書く。
+ * @param {Object} dev S12の行
+ * @return {string} 呼び名（例：服薬ボックス（U001））
+ */
+function deviceLabel_(dev) {
+  var role = String(dev['用途種別'] || dev['deviceType'] || '機器');
+  var who = String(dev['対象user_code'] || dev['拠点'] || '').trim();
+  if (!who) who = '…' + String(dev['deviceId'] || '').slice(-4);
+  return role + '（' + who + '）';
 }
 
 /**

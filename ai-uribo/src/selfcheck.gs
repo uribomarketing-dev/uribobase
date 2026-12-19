@@ -19,9 +19,12 @@
  * 自己点検を実行する。問題があれば社員へ1通だけ送る。
  * @return {string} 実行サマリ
  */
-function selfCheck() {
+function selfCheck(e) {
   var proc = 'selfCheck';
-  return withLock_(proc, 60000, function () { return selfCheckBody_(proc); },
+  return withLock_(proc, 60000, function () {
+    if (alreadyRanByTrigger_(proc, e, todayStr_())) return '本日は実行済みのためスキップ';
+    return selfCheckBody_(proc);
+  },
     function () { return '他の処理が実行中のためスキップ'; });
 }
 
@@ -62,13 +65,21 @@ function selfCheckBody_(proc) {
   var body = issues.join('\n');
   var cache = CacheService.getScriptCache();
   var digest = String(body.length) + ':' + body.substring(0, 80);
-  if (cache.get('selfcheck_last') === digest) {
+  // テストモード中は、この知らせ自体が「記録するだけ」になって誰にも届かない。
+  // 週に1回だけは、テストモードでも社員へ実際に送る（止まっていることを人が知る唯一の道）
+  var realNotice = isTrue_(getSetting('test_mode', 'FALSE')) && testModeNoticeDue_();
+  if (!realNotice && cache.get('selfcheck_last') === digest) {
     logInfo(proc, summary + '（前回と同じ内容のため送信省略）');
     return summary + '（通知省略）';
   }
   cache.put('selfcheck_last', digest, 21600);
 
   var lines = ['【AI Uribo 自己点検】' + nowStr_()];
+  if (realNotice) {
+    lines.push('※いまテストモード中のため、ふだんのLINEは1通も送られていません。');
+    lines.push('　この知らせだけは、週に1回、実際にお送りしています。');
+    lines.push('');
+  }
   lines.push('次の点をご確認ください。');
   lines.push('');
   issues.forEach(function (t) { lines.push('・' + t); });
@@ -76,9 +87,21 @@ function selfCheckBody_(proc) {
     lines.push('');
     lines.push('（自動で直したもの：' + fixed.join('、') + '）');
   }
-  var n = sendToEscalationStaff([msgText_(lines.join('\n'))], proc);
-  logInfo(proc, summary + ' / 送信' + n + '名');
+  var n = sendToEscalationStaff([msgText_(lines.join('\n'))], proc, { evenInTestMode: realNotice });
+  if (realNotice && n > 0) {
+    PropertiesService.getScriptProperties().setProperty('SELFCHECK_REAL_NOTICE_ON', todayStr_());
+  }
+  logInfo(proc, summary + ' / 送信' + n + '名' + (realNotice ? '（テストモード中だが実際に送信）' : ''));
   return summary;
+}
+
+/**
+ * テストモード中の「実際に送る知らせ」を、いま送ってよいか（前回から7日以上あいているか）。
+ * @return {boolean} 送ってよければ true
+ */
+function testModeNoticeDue_() {
+  var last = String(PropertiesService.getScriptProperties().getProperty('SELFCHECK_REAL_NOTICE_ON') || '');
+  return !last || daysBetween_(last, todayStr_()) >= 7;
 }
 
 /**

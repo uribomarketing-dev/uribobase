@@ -53,19 +53,51 @@ function batchElapsedSec_() {
 }
 
 /**
+ * 時刻トリガーから呼ばれたとき、同じ期間の分がもう済んでいれば true を返す。
+ *
+ * トリガーは「設定した人のGoogleアカウント」に付く。別のアカウントで
+ * 「トリガーを設定する」を実行すると、前のアカウントの分は見えないので消せず、
+ * 同じ処理が2本ずつ動く（2026-12の実行ログで、朝の確認が10:23と10:42に2回動いていた）。
+ * 2回動くと、質問が二重に出る・台帳の取り合いでセンサーの通知を取りこぼす、が起きる。
+ * 人にトリガーの掃除を頼むのではなく、2本目が何もしないで終わるようにする。
+ *
+ * 手動実行（メニュー・エディタ）とテストは引数にトリガー情報が無いので、対象にしない。
+ * 必ずロックの内側で呼ぶこと（外で呼ぶと2本が同時に通り抜ける）。
+ *
+ * @param {string} proc 処理名
+ * @param {Object} e トリガーが渡すイベント（手動実行のときは undefined）
+ * @param {string} periodKey 期間を表す文字列（1日1回なら日付、1時間1回なら日付＋時）
+ * @return {boolean} 済んでいれば true
+ */
+function alreadyRanByTrigger_(proc, e, periodKey) {
+  if (!e || typeof e !== 'object' || !e.triggerUid) return false;
+  var props = PropertiesService.getScriptProperties();
+  var name = 'RAN_' + proc;
+  if (props.getProperty(name) === String(periodKey)) {
+    logInfo(proc, 'この回の分は実行済みのため何もしません（トリガーが二重に設定されています）');
+    return true;
+  }
+  props.setProperty(name, String(periodKey));
+  return false;
+}
+
+/**
  * 朝バッチ。前日分を自動充足したうえで不足を検出し、確認LINEを送る。
  * @return {string} 実行サマリ
  */
-function morningBatch() {
+function morningBatch(e) {
   var proc = 'morningBatch';
   return withLock_(proc, BATCH_LOCK_WAIT_MS, function () {
     try {
+      if (alreadyRanByTrigger_(proc, e, todayStr_())) return '本日は実行済みのためスキップ';
       logStart(proc);
       startBatchClock_();
       var targetDate = addDays_(todayStr_(), -1);
 
       safely_(proc, function () { flushQueue(); });
       var auto = safely_(proc, function () { return runAutoFill(targetDate); }, { filled: 0 });
+      // 前日より前で、まだ記録にしていない日があれば追いつく（設定前に貯まった生ログなど）
+      safely_(proc, function () { catchUpAutoFill_(targetDate); });
       // 埋めた直後に噛み合わない記録を洗う。ここで聞き直しに戻した項目は、この後の検出で質問になる
       var bad = safely_(proc, function () { return checkConsistency(targetDate); },
         { 再確認: 0, 要判断: 0, 一覧: [] });
@@ -80,6 +112,9 @@ function morningBatch() {
         '【' + md + 'までの確認】',
         proc
       );
+
+      // 人が見るための一覧（利用者×日）を作り直す。失敗しても記録そのものには影響しない
+      safely_(proc, function () { rebuildDailySummary(); });
 
       var summary = '自動充足' + auto.filled + '件 / 食い違い' + bad.一覧.length + '件'
         + ' / 新規検出' + gaps.length + '件 / 送信' + sentTotal + '件'
@@ -249,10 +284,11 @@ function nightBatchNow() {
  * 未完了・「わからない」の残件と、精度指標（質問件数・わからない率・自動充足率）を社員へ送る。
  * @return {string} 実行サマリ
  */
-function weeklyDigest() {
+function weeklyDigest(e) {
   var proc = 'weeklyDigest';
   return withLock_(proc, BATCH_LOCK_WAIT_MS, function () {
    try {
+    if (alreadyRanByTrigger_(proc, e, todayStr_())) return '本日は実行済みのためスキップ';
     logStart(proc);
     startBatchClock_();
     var days = getSettingNum('digest_lookback_days', 7);
@@ -298,6 +334,14 @@ function weeklyDigest() {
     lines.push('検出' + gapsInRange.length + '件 / 完了' + done.length + '件 / 未完了' + open.length + '件');
     lines.push('質問した件数：' + askCount + '件（うち「わからない」' + unknowns.length + '件・' + unknownRate + '%）');
     lines.push('自動で埋まった件数：' + autoFilled + '件（自動充足率 ' + autoRate + '%）');
+    // 「今週、記録が何日ぶん積み上がったか」を必ず数字で出す。
+    // 0が続けば、質問が止まっている・センサーが止まっている、のどちらかだと人が気づける
+    safely_(proc, function () {
+      var acc = countDailyAccumulation_(from, to);
+      lines.push('今週積み上がった記録：利用者×日で ' + acc.days + '行'
+        + '（薬箱の開放 ' + acc.opens + '回・人の回答 ' + acc.human + '件・未確認の推定 ' + acc.estimated + '件）');
+      if (!acc.days) lines.push('⚠ 今週は1行も積み上がっていません。センサーと質問の両方が止まっています');
+    });
     if (needsReview) {
       lines.push('うち推定で埋めた「要精査」：' + needsReview + '件'
         + '（LINEで「精査」と送るか、S7補完台帳の要精査列をご確認ください）');

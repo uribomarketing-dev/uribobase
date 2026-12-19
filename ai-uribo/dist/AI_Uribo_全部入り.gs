@@ -7,7 +7,7 @@
  * 使い方：GASエディタにスクリプトを1つ作り、このファイルの中身を全文貼り付けるだけ。
  * （appsscript.json だけは別途、プロジェクトの設定から差し替えてください）
  *
- * 収録: 26ファイル
+ * 収録: 27ファイル
  */
 
 // ============================================================================
@@ -1043,8 +1043,11 @@ function sendToStaff(staffId, messages, opts) {
 
   var body = JSON.stringify(messages);
 
-  // テストモード中は実際には送らない（設定作業中に現場へ誤送信しないため）
-  if (isTrue_(getSetting('test_mode', 'FALSE'))) {
+  // テストモード中は実際には送らない（設定作業中に現場へ誤送信しないため）。
+  // ただし「システムが止まっている」という社員あての知らせだけは通す（evenInTestMode）。
+  // これを止めてしまうと、テストモードの解除忘れそのものを誰にも伝えられない
+  // （2026-09-21〜12-19の約3か月、毎朝の「要対応8件」が記録されるだけで誰にも届かなかった）
+  if (isTrue_(getSetting('test_mode', 'FALSE')) && !opts.evenInTestMode) {
     if (opts.taskRowNumber) {
       updateRow(SHEETS.TASK, opts.taskRowNumber, {
         '送信本文': body, '送信状態': SEND_STATUS.TEST, '送信日時': nowStr_()
@@ -1116,11 +1119,12 @@ function sendToStaff(staffId, messages, opts) {
  * @param {string} label ログ用の名称
  * @return {number} 送信できた人数
  */
-function sendToEscalationStaff(messages, label) {
+function sendToEscalationStaff(messages, label, opts) {
   var n = 0;
+  var evenInTestMode = !!(opts && opts.evenInTestMode);
   escalationStaff_().forEach(function (s) {
     var r = safely_(label, function () {
-      return sendToStaff(s['staff_id'], messages, { label: label });
+      return sendToStaff(s['staff_id'], messages, { label: label, evenInTestMode: evenInTestMode });
     }, { ok: false });
     if (r && r.ok) n++;
   });
@@ -1857,6 +1861,7 @@ function onOpen() {
     .addItem('夜の確認セットを今すぐ実行', 'nightBatchNow')
     .addItem('週次ダイジェストを今すぐ実行', 'weeklyDigest')
     .addItem('月次まとめを作る（監査用）', 'menuMonthlyReport_')
+    .addItem('日次まとめを作り直す（利用者×日の一覧）', 'menuRebuildDaily_')
     .addItem('バックアップを今すぐ実行', 'dailyBackup')
     .addItem('自己点検を今すぐ実行', 'selfCheck')
     .addItem('古い行を保管シートへ移す', 'archiveOldRows')
@@ -3099,7 +3104,14 @@ var AUTOFILL_SOURCES = [
     id: 'switchbot_medication',
     生ログ種別: 'raw_switchbot',
     必要フラグ: '服薬自動',
+    // 「箱が開いた」はセンサーが検知した事実なので、利用者ごとの許可（服薬自動）を待たずに記録する。
+    // 許可が要るのは、そこから先の「服薬したとみられる」という推定のほうだけ。
+    // これが無いと、センサーが毎日動いていても記録は1行も増えない
+    // （2026-08〜12の4か月、開閉2,236件が生ログのまま、記録としては0件だった）
+    事実はフラグ不要: true,
     説明: 'SwitchBot服薬ログ → 開放の事実＋服薬確認（推定）',
+    // 1日ぶんの開閉を、利用者ごとに1件へまとめる（下の summarizeBoxOpens_ を参照）
+    集約: function (raws) { return summarizeBoxOpens_(raws); },
     map: function (raw) {
       var v = String(raw['値'] || '').trim();
       var detail = v ? ('開放を検知 ' + v) : '開放を検知';
@@ -3313,8 +3325,9 @@ function runAutoFillBody_(proc, targetDate) {
   AUTOFILL_SOURCES.forEach(function (src) {
     result.bySource[src.id] = 0;
     safely_(proc + ':' + src.id, function () {
-      logs.filter(function (r) { return String(r['対象種別']) === src.生ログ種別; })
-        .forEach(function (raw) {
+      var rawLogs = logs.filter(function (r) { return String(r['対象種別']) === src.生ログ種別; });
+      if (src.集約) rawLogs = src.集約(rawLogs);
+      rawLogs.forEach(function (raw) {
           var rawTarget = String(raw['対象'] || 'ALL');
 
           src.map(raw).forEach(function (fill) {
@@ -3326,8 +3339,12 @@ function runAutoFillBody_(proc, targetDate) {
             targets.forEach(function (target) {
               var user = users[target];
 
-              // 利用者マスタで自動対応フラグがOFFなら自動充足しない（人に聞く）
-              if (src.必要フラグ) {
+              // 利用者マスタで自動対応フラグがOFFなら自動充足しない（人に聞く）。
+              // ただしセンサーが検知した事実そのものは、フラグが無くても記録する
+              var factOnly = src.事実はフラグ不要 && !fill.推定;
+              if (factOnly) {
+                if (!user || !isTrue_(user['有効'])) { result.skipped++; return; }
+              } else if (src.必要フラグ) {
                 if (!user || !isTrue_(user[src.必要フラグ]) || !isTrue_(user['有効'])) {
                   result.skipped++;
                   return;
@@ -3356,6 +3373,101 @@ function runAutoFillBody_(proc, targetDate) {
     + '／学習済みで質問を省いたもの ' + result.autoConfirmed + '件・'
     + JSON.stringify(result.bySource) + '） / スキップ ' + result.skipped + '件');
   return result;
+}
+
+/**
+ * 薬箱の開閉ログを、利用者ごとに「その日に開いた回数と時刻」の1件へまとめる。
+ *
+ * 【なぜ要るか】
+ * 生ログには「開いた」だけでなく「閉じた」「閉じている（定時の状態確認）」
+ * 「開いたまま」も入っている。これを1行ずつ「開放を検知」と読むと、
+ * 一度も開いていない日にまで「服薬したとみられる」と記録してしまう（静かに嘘の記録ができる）。
+ * 開いた事実だけを数え、1日に何度開いても記録は1件にする。
+ *
+ *   開閉：open（07:42）     … 開いた（通知）。時刻はかっこの中
+ *   状態:open               … 開いている（定時確認）。時刻は取り込んだ時刻
+ *   開閉：close／状態:close … 閉じた・閉じている。数えない
+ *   状態:timeOutNotClose    … 開いたまま。いつ開いたか分からないので数えない
+ *   それ以外（手入力など）  … 形式が分からないものは捨てずに、そのまま1件として残す
+ *
+ * @param {Array.<Object>} raws その日の raw_switchbot の行
+ * @return {Array.<Object>} 利用者ごとに1件にまとめた行（開いていない利用者は含まない）
+ */
+function summarizeBoxOpens_(raws) {
+  var byTarget = {};
+  var order = [];
+  raws.forEach(function (r) {
+    var target = String(r['対象'] || 'ALL');
+    var v = String(r['値'] || '').trim();
+    var sensorFormat = /^(開閉：|状態:)/.test(v);
+    var token = sensorFormat ? boxOpenTime_(r) : v;
+    if (!token) return;                                     // 閉じた・開いたまま は数えない
+    if (!byTarget[target]) {
+      byTarget[target] = { first: r, times: [], other: [], seen: {} };
+      order.push(target);
+    }
+    var bucket = byTarget[target];
+    if (bucket.seen[token]) return;                         // 同じ分の通知と状態確認を二重に数えない
+    bucket.seen[token] = true;
+    (sensorFormat ? bucket.times : bucket.other).push(token);
+  });
+
+  return order.map(function (target) {
+    var b = byTarget[target];
+    var parts = [];
+    if (b.times.length) {
+      var shown = b.times.slice(0, 12);
+      parts.push(b.times.length + '回（' + shown.join('・')
+        + (b.times.length > shown.length ? '・ほか' + (b.times.length - shown.length) + '回' : '') + '）');
+    }
+    if (b.other.length) parts.push(b.other.join('・'));
+    var out = {};
+    Object.keys(b.first).forEach(function (k) { out[k] = b.first[k]; });
+    out['値'] = parts.join('／');
+    return out;
+  });
+}
+
+/**
+ * 過去ぶんの自動充足に追いつく。
+ *
+ * 朝のバッチは前日ぶんしか見ない。そのため、設定が整う前に貯まった生ログや、
+ * バッチが動かなかった日の生ログは、放っておくと永久に記録にならない。
+ * まだ処理していない日を古い順に、時間の許す範囲で埋めていく（何度呼んでも同じ結果になる）。
+ * どこまで済んだかはスクリプトプロパティ AUTOFILL_DONE_UNTIL に持つ。
+ *
+ * @param {string} untilDate この日の前日までを対象にする（YYYY-MM-DD。通常は「きのう」）
+ * @param {number} [budgetSec] 使ってよい秒数（省略時90秒）
+ * @return {{days:number, filled:number, remaining:number}} 処理した日数・埋めた件数・残り日数
+ */
+function catchUpAutoFill_(untilDate, budgetSec) {
+  var proc = 'catchUpAutoFill_';
+  var props = PropertiesService.getScriptProperties();
+  var until = toDateStr_(untilDate);
+  var started = new Date().getTime();
+  var limit = (budgetSec || 90) * 1000;
+
+  // 生ログがある日だけを対象にする（何も無い日を1日ずつ開けても仕方がない）
+  var has = {};
+  findRows(SHEETS.LOG_IMPORT, function (r) { return String(r['対象種別']).indexOf('raw_') === 0; })
+    .forEach(function (r) { has[toDateStr_(r['発生日'])] = true; });
+  var doneUntil = String(props.getProperty('AUTOFILL_DONE_UNTIL') || '');
+  var pending = Object.keys(has).filter(function (d) { return d > doneUntil && d < until; }).sort();
+
+  var out = { days: 0, filled: 0, remaining: pending.length };
+  for (var i = 0; i < pending.length; i++) {
+    if (new Date().getTime() - started > limit) break;
+    var res = runAutoFill(pending[i]);
+    out.days++;
+    out.filled += (res && res.filled) || 0;
+    out.remaining--;
+    props.setProperty('AUTOFILL_DONE_UNTIL', pending[i]);
+  }
+  if (out.days) {
+    logInfo(proc, '過去ぶん ' + out.days + '日を処理 / 記録 ' + out.filled + '件'
+      + (out.remaining ? ' / 残り' + out.remaining + '日（次回のバッチで続きを行います）' : ' / すべて追いつきました'));
+  }
+  return out;
 }
 
 /**
@@ -4879,19 +4991,51 @@ function batchElapsedSec_() {
 }
 
 /**
+ * 時刻トリガーから呼ばれたとき、同じ期間の分がもう済んでいれば true を返す。
+ *
+ * トリガーは「設定した人のGoogleアカウント」に付く。別のアカウントで
+ * 「トリガーを設定する」を実行すると、前のアカウントの分は見えないので消せず、
+ * 同じ処理が2本ずつ動く（2026-12の実行ログで、朝の確認が10:23と10:42に2回動いていた）。
+ * 2回動くと、質問が二重に出る・台帳の取り合いでセンサーの通知を取りこぼす、が起きる。
+ * 人にトリガーの掃除を頼むのではなく、2本目が何もしないで終わるようにする。
+ *
+ * 手動実行（メニュー・エディタ）とテストは引数にトリガー情報が無いので、対象にしない。
+ * 必ずロックの内側で呼ぶこと（外で呼ぶと2本が同時に通り抜ける）。
+ *
+ * @param {string} proc 処理名
+ * @param {Object} e トリガーが渡すイベント（手動実行のときは undefined）
+ * @param {string} periodKey 期間を表す文字列（1日1回なら日付、1時間1回なら日付＋時）
+ * @return {boolean} 済んでいれば true
+ */
+function alreadyRanByTrigger_(proc, e, periodKey) {
+  if (!e || typeof e !== 'object' || !e.triggerUid) return false;
+  var props = PropertiesService.getScriptProperties();
+  var name = 'RAN_' + proc;
+  if (props.getProperty(name) === String(periodKey)) {
+    logInfo(proc, 'この回の分は実行済みのため何もしません（トリガーが二重に設定されています）');
+    return true;
+  }
+  props.setProperty(name, String(periodKey));
+  return false;
+}
+
+/**
  * 朝バッチ。前日分を自動充足したうえで不足を検出し、確認LINEを送る。
  * @return {string} 実行サマリ
  */
-function morningBatch() {
+function morningBatch(e) {
   var proc = 'morningBatch';
   return withLock_(proc, BATCH_LOCK_WAIT_MS, function () {
     try {
+      if (alreadyRanByTrigger_(proc, e, todayStr_())) return '本日は実行済みのためスキップ';
       logStart(proc);
       startBatchClock_();
       var targetDate = addDays_(todayStr_(), -1);
 
       safely_(proc, function () { flushQueue(); });
       var auto = safely_(proc, function () { return runAutoFill(targetDate); }, { filled: 0 });
+      // 前日より前で、まだ記録にしていない日があれば追いつく（設定前に貯まった生ログなど）
+      safely_(proc, function () { catchUpAutoFill_(targetDate); });
       // 埋めた直後に噛み合わない記録を洗う。ここで聞き直しに戻した項目は、この後の検出で質問になる
       var bad = safely_(proc, function () { return checkConsistency(targetDate); },
         { 再確認: 0, 要判断: 0, 一覧: [] });
@@ -4906,6 +5050,9 @@ function morningBatch() {
         '【' + md + 'までの確認】',
         proc
       );
+
+      // 人が見るための一覧（利用者×日）を作り直す。失敗しても記録そのものには影響しない
+      safely_(proc, function () { rebuildDailySummary(); });
 
       var summary = '自動充足' + auto.filled + '件 / 食い違い' + bad.一覧.length + '件'
         + ' / 新規検出' + gaps.length + '件 / 送信' + sentTotal + '件'
@@ -5075,10 +5222,11 @@ function nightBatchNow() {
  * 未完了・「わからない」の残件と、精度指標（質問件数・わからない率・自動充足率）を社員へ送る。
  * @return {string} 実行サマリ
  */
-function weeklyDigest() {
+function weeklyDigest(e) {
   var proc = 'weeklyDigest';
   return withLock_(proc, BATCH_LOCK_WAIT_MS, function () {
    try {
+    if (alreadyRanByTrigger_(proc, e, todayStr_())) return '本日は実行済みのためスキップ';
     logStart(proc);
     startBatchClock_();
     var days = getSettingNum('digest_lookback_days', 7);
@@ -5124,6 +5272,14 @@ function weeklyDigest() {
     lines.push('検出' + gapsInRange.length + '件 / 完了' + done.length + '件 / 未完了' + open.length + '件');
     lines.push('質問した件数：' + askCount + '件（うち「わからない」' + unknowns.length + '件・' + unknownRate + '%）');
     lines.push('自動で埋まった件数：' + autoFilled + '件（自動充足率 ' + autoRate + '%）');
+    // 「今週、記録が何日ぶん積み上がったか」を必ず数字で出す。
+    // 0が続けば、質問が止まっている・センサーが止まっている、のどちらかだと人が気づける
+    safely_(proc, function () {
+      var acc = countDailyAccumulation_(from, to);
+      lines.push('今週積み上がった記録：利用者×日で ' + acc.days + '行'
+        + '（薬箱の開放 ' + acc.opens + '回・人の回答 ' + acc.human + '件・未確認の推定 ' + acc.estimated + '件）');
+      if (!acc.days) lines.push('⚠ 今週は1行も積み上がっていません。センサーと質問の両方が止まっています');
+    });
     if (needsReview) {
       lines.push('うち推定で埋めた「要精査」：' + needsReview + '件'
         + '（LINEで「精査」と送るか、S7補完台帳の要精査列をご確認ください）');
@@ -6397,8 +6553,13 @@ function monthlyReport(yyyymm) {
   var proc = 'monthlyReport';
   return withLock_(proc, BATCH_LOCK_WAIT_MS, function () {
     try {
+      if (alreadyRanByTrigger_(proc, yyyymm, todayStr_())) return '本日は実行済みのためスキップ';
       logStart(proc);
-      var month = String(yyyymm || '').trim() || previousMonth_();
+      // 時刻トリガーから呼ばれると、引数には対象月ではなくトリガーの情報（オブジェクト）が入る。
+      // それをそのまま文字にすると「[object Object]」になり、月次_[object Object] という
+      // シートができていた（2026-09〜12の月次まとめは、すべてこの名前で上書きされていた）
+      var month = (typeof yyyymm === 'string' ? yyyymm.trim() : '') || previousMonth_();
+      if (!/^\d{4}-\d{2}$/.test(month)) return '対象月は YYYY-MM の形で指定してください（受け取った値：' + month + '）';
       var days = monthDays_(month);
       var rows = buildMonthlyRows_(month, days);
       writeMonthlySheet_(month, rows);
@@ -6600,6 +6761,177 @@ function menuMonthlyReport_() {
 }
 
 // ============================================================================
+// daily.gs
+// ============================================================================
+
+/**
+ * 日次まとめ（利用者 × 日の一覧）
+ *
+ * 【なぜ要るか】
+ * センサーの通知は1回ごとに1行ずつ貯まるので、4か月で2,000行を超える。
+ * 行は増えているのに、「この人は、この日、薬箱を朝と夕に開けたのか」には誰も答えられない。
+ * 貯まっているだけで、積み上がってはいない状態だった（2026-12-19に判明）。
+ *
+ * そこで、生ログを「利用者ごと・1日ごとに1行」へ畳んだ一覧を、毎朝つくり直す。
+ * 人が何もしなくても1日1行ずつ増え、あとから人の回答や推定が入れば同じ行に数が載る。
+ *
+ * 【この一覧の位置づけ】
+ * ・正本ではない。S4（実績ログ）から何度でも作り直せる写し
+ * ・氏名は載せない（user_code だけ。照合は S9_対応表）
+ * ・「開けた」はセンサーの事実。「飲んだ」とは書かない（それを確かめるのは人）
+ */
+
+/** 日次まとめのシート名 @type {string} */
+var DAILY_SHEET_NAME = 'S14_日次まとめ';
+
+/** 日次まとめの見出し @type {Array.<string>} */
+var DAILY_HEADERS = ['対象日', '拠点', 'user_code', '薬箱を開けた回数',
+  '朝（5〜10時）', '昼（10〜15時）', '夕（15〜20時）', '夜（20〜翌5時）',
+  '開けた時刻', '人が答えた記録', '機械の推定（未確認）', '更新日時'];
+
+/**
+ * 薬箱の生ログ1行が「開いた」を表していれば、その時刻（HH:mm）を返す。
+ * 閉じた・閉じている・開いたまま、のときは空文字。
+ * @param {Object} r S4の行
+ * @return {string} HH:mm または空文字
+ */
+function boxOpenTime_(r) {
+  var v = String(r['値'] || '').trim();
+  if (!/^(開閉：|状態:)open/.test(v)) return '';
+  var m = v.match(/（(\d{1,2}:\d{2})/);
+  var t = m ? m[1] : (String(toDateTimeStr_(r['取込日時']) || '').split(' ')[1] || '');
+  return t.length === 4 ? '0' + t : t;
+}
+
+/**
+ * 時刻（HH:mm）を、朝・昼・夕・夜の区分（0〜3）にする。
+ * @param {string} hhmm 時刻
+ * @return {number} 0=朝 1=昼 2=夕 3=夜
+ */
+function daySlot_(hhmm) {
+  var h = parseInt(String(hhmm).split(':')[0], 10);
+  if (h >= 5 && h < 10) return 0;
+  if (h >= 10 && h < 15) return 1;
+  if (h >= 15 && h < 20) return 2;
+  return 3;
+}
+
+/**
+ * S4から、利用者×日の行を組み立てる。
+ * @return {Array.<Array>} DAILY_HEADERS の並びの行（新しい日が上）
+ */
+function buildDailyRows_() {
+  var users = {};
+  findRows(SHEETS.USER).forEach(function (u) { users[String(u['user_code'])] = u; });
+  var autoIds = AUTOFILL_SOURCES.map(function (s) { return s.id; });
+
+  var days = {};
+  findRows(SHEETS.LOG_IMPORT).forEach(function (r) {
+    var code = String(r['対象'] || '');
+    if (!users[code]) return;                       // 利用者ごとの記録だけを載せる
+    var date = toDateStr_(r['発生日']);
+    if (!date) return;
+    var key = date + '\t' + code;
+    var d = days[key];
+    if (!d) d = days[key] = { date: date, code: code, times: [], seen: {}, human: 0, estimated: 0 };
+
+    var type = String(r['対象種別']);
+    if (type === 'raw_switchbot' && String(r['項目名']) === '服薬') {
+      var t = boxOpenTime_(r);
+      if (t && !d.seen[t]) { d.seen[t] = true; d.times.push(t); }
+    } else if (type === 'support') {
+      if (String(r['確度']) === CERTAINTY.ESTIMATED) d.estimated++;
+      else if (autoIds.indexOf(String(r['取込元'])) < 0) d.human++;
+    }
+  });
+
+  var now = nowStr_();
+  return Object.keys(days).map(function (k) { return days[k]; })
+    .filter(function (d) { return d.times.length || d.human || d.estimated; })
+    .sort(function (a, b) {
+      return a.date === b.date ? (a.code < b.code ? -1 : 1) : (a.date < b.date ? 1 : -1);
+    })
+    .map(function (d) {
+      var slots = ['', '', '', ''];
+      d.times.forEach(function (t) { slots[daySlot_(t)] = '○'; });
+      return [d.date, String(users[d.code]['拠点'] || ''), d.code, d.times.length,
+        slots[0], slots[1], slots[2], slots[3], d.times.join('・'), d.human, d.estimated, now];
+    });
+}
+
+/**
+ * 日次まとめを作り直す。
+ *
+ * S4に残っている日ぶんは作り直し、S4から保管へ移された古い日ぶんは、今ある行をそのまま残す
+ * （作り直しのたびに古い日が消えていく、という静かな欠落を防ぐ）。
+ * @return {string} 実行サマリ
+ */
+function rebuildDailySummary() {
+  var proc = 'rebuildDailySummary';
+  var rows = buildDailyRows_();
+  var width = DAILY_HEADERS.length;
+  var book = book_();
+  var sh = book.getSheetByName(DAILY_SHEET_NAME);
+  if (!sh) {
+    sh = book.insertSheet(DAILY_SHEET_NAME);
+    sh.getRange(1, 1, 1, width).setValues([DAILY_HEADERS]).setFontWeight('bold').setBackground('#EFEFEF');
+    sh.setFrozenRows(1);
+    sh.getRange(1, 1).setNote('利用者ごと・1日ごとの一覧。毎朝のバッチがS4_実績ログ取込から作り直します。'
+      + '「開けた」はセンサーが検知した事実で、「服薬した」という意味ではありません。'
+      + '氏名は載せません（S9_対応表で照合してください）');
+  }
+
+  // S4に残っているいちばん古い日より前の行は、作り直せないので残す
+  var oldest = rows.length ? rows[rows.length - 1][0] : '';
+  var keep = [];
+  var last = sh.getLastRow();
+  if (last > 1) {
+    sh.getRange(2, 1, last - 1, width).getValues().forEach(function (r) {
+      var d = toDateStr_(r[0]);
+      if (d && oldest && d < oldest) keep.push(r);
+    });
+    sh.getRange(2, 1, last - 1, width).clearContent();
+  }
+
+  var all = rows.concat(keep);
+  if (all.length) sh.getRange(2, 1, all.length, width).setValues(all);
+  invalidateCache_(DAILY_SHEET_NAME);
+
+  var summary = '日次まとめ ' + all.length + '行（作り直し ' + rows.length + '行 / 保管済みの日 ' + keep.length + '行）';
+  logInfo(proc, summary);
+  return summary;
+}
+
+/**
+ * 直近の「積み上がり」を数える（週次ダイジェスト・自己点検用）。
+ * @param {string} fromDate 開始日 YYYY-MM-DD
+ * @param {string} toDate 終了日 YYYY-MM-DD
+ * @return {{days:number, opens:number, human:number, estimated:number}} 記録のある利用者×日の数・開放回数・人の記録・推定
+ */
+function countDailyAccumulation_(fromDate, toDate) {
+  var from = toDateStr_(fromDate);
+  var to = toDateStr_(toDate);
+  var out = { days: 0, opens: 0, human: 0, estimated: 0 };
+  buildDailyRows_().forEach(function (r) {
+    if (r[0] < from || r[0] > to) return;
+    out.days++;
+    out.opens += Number(r[3]) || 0;
+    out.human += Number(r[9]) || 0;
+    out.estimated += Number(r[10]) || 0;
+  });
+  return out;
+}
+
+/**
+ * メニューから日次まとめを作り直す。
+ * @return {void}
+ */
+function menuRebuildDaily_() {
+  var ui = SpreadsheetApp.getUi();
+  ui.alert('日次まとめ', rebuildDailySummary() + '\n\n「' + DAILY_SHEET_NAME + '」シートをご覧ください。', ui.ButtonSet.OK);
+}
+
+// ============================================================================
 // selfcheck.gs
 // ============================================================================
 
@@ -6624,9 +6956,12 @@ function menuMonthlyReport_() {
  * 自己点検を実行する。問題があれば社員へ1通だけ送る。
  * @return {string} 実行サマリ
  */
-function selfCheck() {
+function selfCheck(e) {
   var proc = 'selfCheck';
-  return withLock_(proc, 60000, function () { return selfCheckBody_(proc); },
+  return withLock_(proc, 60000, function () {
+    if (alreadyRanByTrigger_(proc, e, todayStr_())) return '本日は実行済みのためスキップ';
+    return selfCheckBody_(proc);
+  },
     function () { return '他の処理が実行中のためスキップ'; });
 }
 
@@ -6667,13 +7002,21 @@ function selfCheckBody_(proc) {
   var body = issues.join('\n');
   var cache = CacheService.getScriptCache();
   var digest = String(body.length) + ':' + body.substring(0, 80);
-  if (cache.get('selfcheck_last') === digest) {
+  // テストモード中は、この知らせ自体が「記録するだけ」になって誰にも届かない。
+  // 週に1回だけは、テストモードでも社員へ実際に送る（止まっていることを人が知る唯一の道）
+  var realNotice = isTrue_(getSetting('test_mode', 'FALSE')) && testModeNoticeDue_();
+  if (!realNotice && cache.get('selfcheck_last') === digest) {
     logInfo(proc, summary + '（前回と同じ内容のため送信省略）');
     return summary + '（通知省略）';
   }
   cache.put('selfcheck_last', digest, 21600);
 
   var lines = ['【AI Uribo 自己点検】' + nowStr_()];
+  if (realNotice) {
+    lines.push('※いまテストモード中のため、ふだんのLINEは1通も送られていません。');
+    lines.push('　この知らせだけは、週に1回、実際にお送りしています。');
+    lines.push('');
+  }
   lines.push('次の点をご確認ください。');
   lines.push('');
   issues.forEach(function (t) { lines.push('・' + t); });
@@ -6681,9 +7024,21 @@ function selfCheckBody_(proc) {
     lines.push('');
     lines.push('（自動で直したもの：' + fixed.join('、') + '）');
   }
-  var n = sendToEscalationStaff([msgText_(lines.join('\n'))], proc);
-  logInfo(proc, summary + ' / 送信' + n + '名');
+  var n = sendToEscalationStaff([msgText_(lines.join('\n'))], proc, { evenInTestMode: realNotice });
+  if (realNotice && n > 0) {
+    PropertiesService.getScriptProperties().setProperty('SELFCHECK_REAL_NOTICE_ON', todayStr_());
+  }
+  logInfo(proc, summary + ' / 送信' + n + '名' + (realNotice ? '（テストモード中だが実際に送信）' : ''));
   return summary;
+}
+
+/**
+ * テストモード中の「実際に送る知らせ」を、いま送ってよいか（前回から7日以上あいているか）。
+ * @return {boolean} 送ってよければ true
+ */
+function testModeNoticeDue_() {
+  var last = String(PropertiesService.getScriptProperties().getProperty('SELFCHECK_REAL_NOTICE_ON') || '');
+  return !last || daysBetween_(last, todayStr_()) >= 7;
 }
 
 /**
@@ -8074,7 +8429,7 @@ function switchbotPoll() {
   var fetched = devices.map(function (d) {
     return {
       dev: d,
-      st: safely_(proc + ':' + d['deviceName'], function () {
+      st: safely_(proc + ':' + deviceLabel_(d), function () {
         return switchbotFetch_('/devices/' + encodeURIComponent(String(d['deviceId'])) + '/status');
       }, null)
     };
@@ -8090,8 +8445,8 @@ function switchbotPoll() {
     fetched.forEach(function (f) {
       var d = f.dev;
       var st = f.st;
-      safely_(proc + ':' + d['deviceName'], function () {
-        if (!st) { unreadable.push(String(d['deviceName']) + '（応答なし）'); return; }
+      safely_(proc + ':' + deviceLabel_(d), function () {
+        if (!st) { unreadable.push(deviceLabel_(d) + '（応答なし）'); return; }
         var role = SWITCHBOT_ROLES[String(d['用途種別'])];
         if (!role) return;
 
@@ -8102,14 +8457,14 @@ function switchbotPoll() {
         // ただ測れていないだけ。これを材料にすると、夜勤の巡回を
         // 「していない」と読み違えたまま静かに記録が歪む。
         if (isDeadBattery_(st.battery)) {
-          skippedDead.push(String(d['deviceName']) + '（電池' + st.battery + '%）');
+          skippedDead.push(deviceLabel_(d) + '（電池' + st.battery + '%）');
           return;
         }
 
         var value = describeStatus_(String(d['用途種別']), st);
         if (!value) {
           // 黙って捨てない。何が返ってきたのかを残さないと、原因にたどり着けない
-          unreadable.push(String(d['deviceName']) + '（読めた項目：' + statusKeys_(st) + '）');
+          unreadable.push(deviceLabel_(d) + '（読めた項目：' + statusKeys_(st) + '）');
           return;
         }
 
@@ -8345,23 +8700,34 @@ function ingestSwitchbotWebhook_(body) {
   var mac = String(ctx.deviceMac || '');
   if (!mac) return 0;
 
-  return withLock_(proc, 60000, function () {
-    // deviceMac から機器を探す（S12でMACを埋めていない場合は deviceId でも照合）
-    var dev = findRow(SHEETS.DEVICE, function (r) {
-      var m = String(r['deviceMac'] || '').replace(/:/g, '').toUpperCase();
-      return m && m === mac.replace(/:/g, '').toUpperCase();
-    }) || findRow(SHEETS.DEVICE, function (r) {
-      return String(r['deviceId'] || '').replace(/:/g, '').toUpperCase() === mac.replace(/:/g, '').toUpperCase();
-    });
+  // 「この通知は記録するものか」は、鍵を取る前に読むだけで決める。
+  // 台帳に載っていない機器（照明・掃除機など）からも通知は昼夜を問わず届く。
+  // その1件ごとに鍵を取っていると、同じ瞬間に届いた薬箱の通知が鍵待ちで捨てられる
+  // （2026-12には未登録2台から1日50〜140件届き、同じ時期に薬箱の記録が途絶えた）
+  var key = mac.replace(/:/g, '').toUpperCase();
+  var dev = findRow(SHEETS.DEVICE, function (r) {
+    var m = String(r['deviceMac'] || '').replace(/:/g, '').toUpperCase();
+    return m && m === key;
+  }) || findRow(SHEETS.DEVICE, function (r) {
+    return String(r['deviceId'] || '').replace(/:/g, '').toUpperCase() === key;
+  });
 
-    if (!dev) {
-      logWarn(proc, '未登録の機器からの通知: ' + mac + '（S12_機器マスタにMACを登録してください）');
-      return 0;
+  if (!dev) {
+    // 同じ警告で実行ログを埋めない（1台につき6時間に1回）。埋まると本当の異常が読めなくなる
+    var cache = CacheService.getScriptCache();
+    if (!cache.get('sb_unknown_' + key)) {
+      cache.put('sb_unknown_' + key, '1', 21600);
+      logWarn(proc, '未登録の機器からの通知: ' + mac + '（S12_機器マスタにMACを登録してください。'
+        + '同じ機器の警告は6時間に1回だけ記録します）');
     }
-    if (!isTrue_(dev['有効'])) return 0;
+    return 0;
+  }
+  if (!isTrue_(dev['有効'])) return 0;
 
-    var role = SWITCHBOT_ROLES[String(dev['用途種別'])];
-    if (!role) return 0;
+  var role = SWITCHBOT_ROLES[String(dev['用途種別'])];
+  if (!role) return 0;
+
+  return withLock_(proc, 60000, function () {
 
     // 夜間の検知は項目名を分けておく（夜間巡回・就寝確認の材料にするため）
     var hour = parseInt(Utilities.formatDate(new Date(), TZ, 'H'), 10);
@@ -8383,7 +8749,7 @@ function ingestSwitchbotWebhook_(body) {
     // もう一度送ってくることがある（実際に「開閉：open（10:55）」が2行入っていた）。
     // 同じ機器・同じ分・同じ内容なら、それは同じ出来事とみなす。
     if (sameWebhookExists_(srcId, eventDate, value)) {
-      logInfo(proc, String(dev['deviceName']) + ' の通知は同じものが既にあるため記録しません');
+      logInfo(proc, deviceLabel_(dev) + ' の通知は同じものが既にあるため記録しません');
       return 0;
     }
 
@@ -8397,7 +8763,7 @@ function ingestSwitchbotWebhook_(body) {
       '取込元': srcId,
       '取込日時': nowStr_()
     });
-    logInfo(proc, String(dev['deviceName']) + ' の通知を記録');
+    logInfo(proc, deviceLabel_(dev) + ' の通知を記録');
 
     // 漏水は待てないので即通知
     if (String(dev['用途種別']) === '漏水' && Number(ctx.detectionState) === 1) {
@@ -8406,6 +8772,22 @@ function ingestSwitchbotWebhook_(body) {
     }
     return 1;
   }, function () { return 0; });
+}
+
+/**
+ * 機器を、実行ログに書いてよい呼び名にする。
+ *
+ * SwitchBotアプリで付けた機器名には、利用者の苗字が入っていることが多い
+ * （「◯◯様　薬箱」など）。それをそのまま実行ログに書くと、氏名を載せない約束の
+ * 台帳に氏名が残る。ログには「用途（利用者コード）」で書く。
+ * @param {Object} dev S12の行
+ * @return {string} 呼び名（例：服薬ボックス（U001））
+ */
+function deviceLabel_(dev) {
+  var role = String(dev['用途種別'] || dev['deviceType'] || '機器');
+  var who = String(dev['対象user_code'] || dev['拠点'] || '').trim();
+  if (!who) who = '…' + String(dev['deviceId'] || '').slice(-4);
+  return role + '（' + who + '）';
 }
 
 /**
@@ -8462,10 +8844,13 @@ function describeWebhook_(ctx) {
  * 日次バックアップを実行する。
  * @return {string} 実行サマリ
  */
-function dailyBackup() {
+function dailyBackup(e) {
   var proc = 'dailyBackup';
   // 書き込みの途中でCSVを吐くと中途半端な状態が残るため、他の処理と直列化する
-  return withLock_(proc, 120000, function () { return dailyBackupBody_(proc); },
+  return withLock_(proc, 120000, function () {
+    if (alreadyRanByTrigger_(proc, e, todayStr_())) return '本日は実行済みのためスキップ';
+    return dailyBackupBody_(proc);
+  },
     function () { return '他の処理が実行中のためスキップ'; });
 }
 
@@ -9120,7 +9505,7 @@ function menuSelfTest_() {
 // ============================================================================
 
 /** この全部入りファイルに入っているはずの関数名 @type {Array.<string>} */
-var BUNDLE_FUNCTIONS = ["activeStaffByLineId_","addDays_","addMissingHeaders_","addUser","addUsersBulk","answerChoice_","apiFills_","apiPing_","apiUsers_","appendRow","applyCorrection_","archiveOldRows","archiveSheet_","askCorrection_","askPriority_","batchElapsedSec_","book_","buildDate_","buildMonthlyRows_","buildQuestion_","buildReviewText_","buildStatusText_","cancelSiblingTasks_","certaintyOf_","checkApiStep_","checkAskStep_","checkBatchesRan_","checkBattery_","checkById_","checkConsistency","checkConsistencyBody_","checkDevices_","checkDriveStep_","checkLearning_","checkLineStep_","checkSecretsStep_","checkSecrets_","checkSetup","checkSheetSize_","checkSheetsStep_","checkSiteNames_","checkSlowBatch_","checkSourcesAlive_","checkStaffLinked_","checkStuckQueue_","checkTestMode_","checkTriggersStep_","checkTriggers_","checkWebhookArriving_","checkWebhookTest_","checkWriteStep_","cleanupSelfTest_","clearSettingCache","countAutoConfirmed_","countAutoFilled_","countNeedsReview_","createAndSendSet","currentHour_","dailyBackup","dailyBackupBody_","dayOfWeek_","daysBetween_","decideStage_","deleteRowsWhere_","describeStatus_","describeWebhook_","detectDayRow_","detectGaps","detectHeader_","disablePhase2","dispatchPendingGaps_","displayName_","doGet","doPost","effectBySourceLines_","effectLines_","effectStats_","enablePhase2","enabledCheckCount_","ensureArchiveSheet_","ensureRestoreGuide_","ensureSheet_","escalationStaff_","excerptAround_","excludeAlreadyAsked_","expandChoices_","exportDiagnostics","fillNightStaffFromShift_","fillPlaceholders_","fillSourceOf_","findRow","findRows","findStaleGaps_","finishTurn_","flushQueue","forSiteOf_","formatMd_","getOrCreateFolder_","getSetting","getSettingNum","guessRole_","handleAlertFeedback_","handleAnswer_","handleApiGet_","handleEvent_","handleMenuWord_","handleNote_","hoursBetween_","hoursSince_","importShiftText","includesReask_","ingestObservations_","ingestSwitchbotWebhook_","initSheets","installTriggers","invalidateCache_","isDeadBattery_","isFirstDigestOfMonth_","isMonthEnd_","isNightKind_","isOfficeStaff_","isQuietHours_","isRehearsal_","isRestKind_","isSiteWord_","isTrue_","isUserCode_","issueRegistrationCode","jsonOut_","lastPolledValue_","learnFromAnswer_","learnKey_","learnLabel_","learnObserve_","learnRow_","learnSpotCheckDue_","learnStage_","learnSummaryLines_","limitAsks_","lineFetch_","lineToken_","listUsers","logError","logInfo","logStart","logWarn","lowBatteryDevices_","makeRegistrationCode_","makeSecret_","markImported_","markReviewed_","matchStaffByName_","median_","menuAddUser_","menuAddUsersBulk_","menuCheckSetup_","menuDiagnostics_","menuDisablePhase2_","menuEmptyReason_","menuEnableAllSupport_","menuEnablePhase2_","menuGoLive_","menuGoTest_","menuImportShift_","menuIssueCode_","menuListUsers_","menuMonthlyReport_","menuNightShift_","menuQueryWebhook_","menuQuickStart_","menuRehearseShift_","menuRotateWebhookSecret_","menuSelfTest_","menuSetSecrets_","menuSetSwitchbot_","menuSetWebappUrl_","menuTestSwitchbotWebhook_","menuVerifyPaste_","monthDays_","monthlyReport","morningBatch","msgButtons_","msgQuickReply_","msgText_","needsPlanDetection_","nextGapId_","nextMonthStr_","nextSeqId_","nextUserCode_","nightBatch","nightBatchNow","nightSendPlan_","nightShiftReport_","nightShiftStaff_","nightStaffNameOf_","notifyContradictions_","nowStr_","offerCorrection_","onFollow_","onOpen","onPostback_","onTextBody_","onText_","padTwo_","parseHour_","parseMappedRow_","parseMatrixRow_","parsePositionalRow_","parseShiftDate_","parseShiftText_","pendingGaps_","previousMonth_","pushRaw_","quickStart","ratePct_","readTable","readTableFromSheet_","recentAnswers_","recordFill_","referenceLogText_","registerGaps","registerGapsBody_","rehearseShiftRequest","rememberBattery_","removeDefaultSheet_","reopenRecord_","replyRaw_","resolveAssignees_","resolveShiftSite_","retireUser","rotateBackups_","rotateWebhookSecret","ruleR01_","ruleR02_","ruleR04_","ruleR05_","runAutoFill","runAutoFillBody_","safely_","sameWebhookExists_","saveReport_","saveShift_","saveSummary_","scanAlerts_","seedChecks_","seedSettings_","seedStaff_","selfCheck","selfCheckBody_","selfTest","selfTestBody_","sendMonthlySummary_","sendNextInSet_","sendToEscalationStaff","sendToStaff","setDisplayName_","setSecrets","setSetting_","setSwitchbotSecrets","setTestMode","sheetToCsv_","sheet_","shiftResultText_","siteOfStaffToday_","siteOfTarget_","sourceSilentMessage_","splitCells_","staffById_","staffByLineId_","startBatchClock_","statusKeys_","supersedeEstimate_","suspectSide_","switchbotFetch_","switchbotHeaders_","switchbotPoll","switchbotQueryWebhook","switchbotSetupWebhook","switchbotSyncDevices","toDateStr_","toDateTimeStr_","todayStr_","truncate_","tryRegisterByCode_","updateRow","validateSignature_","verifyApiKey_","verifyPaste","verifyRequest_","webhookUrl_","weeklyDigest","withLock_","withinBatchBudget_","writeAutoFill_","writeLog","writeMonthlySheet_"];
+var BUNDLE_FUNCTIONS = ["activeStaffByLineId_","addDays_","addMissingHeaders_","addUser","addUsersBulk","alreadyRanByTrigger_","answerChoice_","apiFills_","apiPing_","apiUsers_","appendRow","applyCorrection_","archiveOldRows","archiveSheet_","askCorrection_","askPriority_","batchElapsedSec_","book_","boxOpenTime_","buildDailyRows_","buildDate_","buildMonthlyRows_","buildQuestion_","buildReviewText_","buildStatusText_","cancelSiblingTasks_","catchUpAutoFill_","certaintyOf_","checkApiStep_","checkAskStep_","checkBatchesRan_","checkBattery_","checkById_","checkConsistency","checkConsistencyBody_","checkDevices_","checkDriveStep_","checkLearning_","checkLineStep_","checkSecretsStep_","checkSecrets_","checkSetup","checkSheetSize_","checkSheetsStep_","checkSiteNames_","checkSlowBatch_","checkSourcesAlive_","checkStaffLinked_","checkStuckQueue_","checkTestMode_","checkTriggersStep_","checkTriggers_","checkWebhookArriving_","checkWebhookTest_","checkWriteStep_","cleanupSelfTest_","clearSettingCache","countAutoConfirmed_","countAutoFilled_","countDailyAccumulation_","countNeedsReview_","createAndSendSet","currentHour_","dailyBackup","dailyBackupBody_","dayOfWeek_","daySlot_","daysBetween_","decideStage_","deleteRowsWhere_","describeStatus_","describeWebhook_","detectDayRow_","detectGaps","detectHeader_","deviceLabel_","disablePhase2","dispatchPendingGaps_","displayName_","doGet","doPost","effectBySourceLines_","effectLines_","effectStats_","enablePhase2","enabledCheckCount_","ensureArchiveSheet_","ensureRestoreGuide_","ensureSheet_","escalationStaff_","excerptAround_","excludeAlreadyAsked_","expandChoices_","exportDiagnostics","fillNightStaffFromShift_","fillPlaceholders_","fillSourceOf_","findRow","findRows","findStaleGaps_","finishTurn_","flushQueue","forSiteOf_","formatMd_","getOrCreateFolder_","getSetting","getSettingNum","guessRole_","handleAlertFeedback_","handleAnswer_","handleApiGet_","handleEvent_","handleMenuWord_","handleNote_","hoursBetween_","hoursSince_","importShiftText","includesReask_","ingestObservations_","ingestSwitchbotWebhook_","initSheets","installTriggers","invalidateCache_","isDeadBattery_","isFirstDigestOfMonth_","isMonthEnd_","isNightKind_","isOfficeStaff_","isQuietHours_","isRehearsal_","isRestKind_","isSiteWord_","isTrue_","isUserCode_","issueRegistrationCode","jsonOut_","lastPolledValue_","learnFromAnswer_","learnKey_","learnLabel_","learnObserve_","learnRow_","learnSpotCheckDue_","learnStage_","learnSummaryLines_","limitAsks_","lineFetch_","lineToken_","listUsers","logError","logInfo","logStart","logWarn","lowBatteryDevices_","makeRegistrationCode_","makeSecret_","markImported_","markReviewed_","matchStaffByName_","median_","menuAddUser_","menuAddUsersBulk_","menuCheckSetup_","menuDiagnostics_","menuDisablePhase2_","menuEmptyReason_","menuEnableAllSupport_","menuEnablePhase2_","menuGoLive_","menuGoTest_","menuImportShift_","menuIssueCode_","menuListUsers_","menuMonthlyReport_","menuNightShift_","menuQueryWebhook_","menuQuickStart_","menuRebuildDaily_","menuRehearseShift_","menuRotateWebhookSecret_","menuSelfTest_","menuSetSecrets_","menuSetSwitchbot_","menuSetWebappUrl_","menuTestSwitchbotWebhook_","menuVerifyPaste_","monthDays_","monthlyReport","morningBatch","msgButtons_","msgQuickReply_","msgText_","needsPlanDetection_","nextGapId_","nextMonthStr_","nextSeqId_","nextUserCode_","nightBatch","nightBatchNow","nightSendPlan_","nightShiftReport_","nightShiftStaff_","nightStaffNameOf_","notifyContradictions_","nowStr_","offerCorrection_","onFollow_","onOpen","onPostback_","onTextBody_","onText_","padTwo_","parseHour_","parseMappedRow_","parseMatrixRow_","parsePositionalRow_","parseShiftDate_","parseShiftText_","pendingGaps_","previousMonth_","pushRaw_","quickStart","ratePct_","readTable","readTableFromSheet_","rebuildDailySummary","recentAnswers_","recordFill_","referenceLogText_","registerGaps","registerGapsBody_","rehearseShiftRequest","rememberBattery_","removeDefaultSheet_","reopenRecord_","replyRaw_","resolveAssignees_","resolveShiftSite_","retireUser","rotateBackups_","rotateWebhookSecret","ruleR01_","ruleR02_","ruleR04_","ruleR05_","runAutoFill","runAutoFillBody_","safely_","sameWebhookExists_","saveReport_","saveShift_","saveSummary_","scanAlerts_","seedChecks_","seedSettings_","seedStaff_","selfCheck","selfCheckBody_","selfTest","selfTestBody_","sendMonthlySummary_","sendNextInSet_","sendToEscalationStaff","sendToStaff","setDisplayName_","setSecrets","setSetting_","setSwitchbotSecrets","setTestMode","sheetToCsv_","sheet_","shiftResultText_","siteOfStaffToday_","siteOfTarget_","sourceSilentMessage_","splitCells_","staffById_","staffByLineId_","startBatchClock_","statusKeys_","summarizeBoxOpens_","supersedeEstimate_","suspectSide_","switchbotFetch_","switchbotHeaders_","switchbotPoll","switchbotQueryWebhook","switchbotSetupWebhook","switchbotSyncDevices","testModeNoticeDue_","toDateStr_","toDateTimeStr_","todayStr_","truncate_","tryRegisterByCode_","updateRow","validateSignature_","verifyApiKey_","verifyPaste","verifyRequest_","webhookUrl_","weeklyDigest","withLock_","withinBatchBudget_","writeAutoFill_","writeLog","writeMonthlySheet_"];
 
 /** 収録ファイル数 @type {number} */
-var BUNDLE_FILE_COUNT = 26;
+var BUNDLE_FILE_COUNT = 27;

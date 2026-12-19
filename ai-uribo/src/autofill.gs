@@ -40,7 +40,14 @@ var AUTOFILL_SOURCES = [
     id: 'switchbot_medication',
     生ログ種別: 'raw_switchbot',
     必要フラグ: '服薬自動',
+    // 「箱が開いた」はセンサーが検知した事実なので、利用者ごとの許可（服薬自動）を待たずに記録する。
+    // 許可が要るのは、そこから先の「服薬したとみられる」という推定のほうだけ。
+    // これが無いと、センサーが毎日動いていても記録は1行も増えない
+    // （2026-08〜12の4か月、開閉2,236件が生ログのまま、記録としては0件だった）
+    事実はフラグ不要: true,
     説明: 'SwitchBot服薬ログ → 開放の事実＋服薬確認（推定）',
+    // 1日ぶんの開閉を、利用者ごとに1件へまとめる（下の summarizeBoxOpens_ を参照）
+    集約: function (raws) { return summarizeBoxOpens_(raws); },
     map: function (raw) {
       var v = String(raw['値'] || '').trim();
       var detail = v ? ('開放を検知 ' + v) : '開放を検知';
@@ -254,8 +261,9 @@ function runAutoFillBody_(proc, targetDate) {
   AUTOFILL_SOURCES.forEach(function (src) {
     result.bySource[src.id] = 0;
     safely_(proc + ':' + src.id, function () {
-      logs.filter(function (r) { return String(r['対象種別']) === src.生ログ種別; })
-        .forEach(function (raw) {
+      var rawLogs = logs.filter(function (r) { return String(r['対象種別']) === src.生ログ種別; });
+      if (src.集約) rawLogs = src.集約(rawLogs);
+      rawLogs.forEach(function (raw) {
           var rawTarget = String(raw['対象'] || 'ALL');
 
           src.map(raw).forEach(function (fill) {
@@ -267,8 +275,12 @@ function runAutoFillBody_(proc, targetDate) {
             targets.forEach(function (target) {
               var user = users[target];
 
-              // 利用者マスタで自動対応フラグがOFFなら自動充足しない（人に聞く）
-              if (src.必要フラグ) {
+              // 利用者マスタで自動対応フラグがOFFなら自動充足しない（人に聞く）。
+              // ただしセンサーが検知した事実そのものは、フラグが無くても記録する
+              var factOnly = src.事実はフラグ不要 && !fill.推定;
+              if (factOnly) {
+                if (!user || !isTrue_(user['有効'])) { result.skipped++; return; }
+              } else if (src.必要フラグ) {
                 if (!user || !isTrue_(user[src.必要フラグ]) || !isTrue_(user['有効'])) {
                   result.skipped++;
                   return;
@@ -297,6 +309,101 @@ function runAutoFillBody_(proc, targetDate) {
     + '／学習済みで質問を省いたもの ' + result.autoConfirmed + '件・'
     + JSON.stringify(result.bySource) + '） / スキップ ' + result.skipped + '件');
   return result;
+}
+
+/**
+ * 薬箱の開閉ログを、利用者ごとに「その日に開いた回数と時刻」の1件へまとめる。
+ *
+ * 【なぜ要るか】
+ * 生ログには「開いた」だけでなく「閉じた」「閉じている（定時の状態確認）」
+ * 「開いたまま」も入っている。これを1行ずつ「開放を検知」と読むと、
+ * 一度も開いていない日にまで「服薬したとみられる」と記録してしまう（静かに嘘の記録ができる）。
+ * 開いた事実だけを数え、1日に何度開いても記録は1件にする。
+ *
+ *   開閉：open（07:42）     … 開いた（通知）。時刻はかっこの中
+ *   状態:open               … 開いている（定時確認）。時刻は取り込んだ時刻
+ *   開閉：close／状態:close … 閉じた・閉じている。数えない
+ *   状態:timeOutNotClose    … 開いたまま。いつ開いたか分からないので数えない
+ *   それ以外（手入力など）  … 形式が分からないものは捨てずに、そのまま1件として残す
+ *
+ * @param {Array.<Object>} raws その日の raw_switchbot の行
+ * @return {Array.<Object>} 利用者ごとに1件にまとめた行（開いていない利用者は含まない）
+ */
+function summarizeBoxOpens_(raws) {
+  var byTarget = {};
+  var order = [];
+  raws.forEach(function (r) {
+    var target = String(r['対象'] || 'ALL');
+    var v = String(r['値'] || '').trim();
+    var sensorFormat = /^(開閉：|状態:)/.test(v);
+    var token = sensorFormat ? boxOpenTime_(r) : v;
+    if (!token) return;                                     // 閉じた・開いたまま は数えない
+    if (!byTarget[target]) {
+      byTarget[target] = { first: r, times: [], other: [], seen: {} };
+      order.push(target);
+    }
+    var bucket = byTarget[target];
+    if (bucket.seen[token]) return;                         // 同じ分の通知と状態確認を二重に数えない
+    bucket.seen[token] = true;
+    (sensorFormat ? bucket.times : bucket.other).push(token);
+  });
+
+  return order.map(function (target) {
+    var b = byTarget[target];
+    var parts = [];
+    if (b.times.length) {
+      var shown = b.times.slice(0, 12);
+      parts.push(b.times.length + '回（' + shown.join('・')
+        + (b.times.length > shown.length ? '・ほか' + (b.times.length - shown.length) + '回' : '') + '）');
+    }
+    if (b.other.length) parts.push(b.other.join('・'));
+    var out = {};
+    Object.keys(b.first).forEach(function (k) { out[k] = b.first[k]; });
+    out['値'] = parts.join('／');
+    return out;
+  });
+}
+
+/**
+ * 過去ぶんの自動充足に追いつく。
+ *
+ * 朝のバッチは前日ぶんしか見ない。そのため、設定が整う前に貯まった生ログや、
+ * バッチが動かなかった日の生ログは、放っておくと永久に記録にならない。
+ * まだ処理していない日を古い順に、時間の許す範囲で埋めていく（何度呼んでも同じ結果になる）。
+ * どこまで済んだかはスクリプトプロパティ AUTOFILL_DONE_UNTIL に持つ。
+ *
+ * @param {string} untilDate この日の前日までを対象にする（YYYY-MM-DD。通常は「きのう」）
+ * @param {number} [budgetSec] 使ってよい秒数（省略時90秒）
+ * @return {{days:number, filled:number, remaining:number}} 処理した日数・埋めた件数・残り日数
+ */
+function catchUpAutoFill_(untilDate, budgetSec) {
+  var proc = 'catchUpAutoFill_';
+  var props = PropertiesService.getScriptProperties();
+  var until = toDateStr_(untilDate);
+  var started = new Date().getTime();
+  var limit = (budgetSec || 90) * 1000;
+
+  // 生ログがある日だけを対象にする（何も無い日を1日ずつ開けても仕方がない）
+  var has = {};
+  findRows(SHEETS.LOG_IMPORT, function (r) { return String(r['対象種別']).indexOf('raw_') === 0; })
+    .forEach(function (r) { has[toDateStr_(r['発生日'])] = true; });
+  var doneUntil = String(props.getProperty('AUTOFILL_DONE_UNTIL') || '');
+  var pending = Object.keys(has).filter(function (d) { return d > doneUntil && d < until; }).sort();
+
+  var out = { days: 0, filled: 0, remaining: pending.length };
+  for (var i = 0; i < pending.length; i++) {
+    if (new Date().getTime() - started > limit) break;
+    var res = runAutoFill(pending[i]);
+    out.days++;
+    out.filled += (res && res.filled) || 0;
+    out.remaining--;
+    props.setProperty('AUTOFILL_DONE_UNTIL', pending[i]);
+  }
+  if (out.days) {
+    logInfo(proc, '過去ぶん ' + out.days + '日を処理 / 記録 ' + out.filled + '件'
+      + (out.remaining ? ' / 残り' + out.remaining + '日（次回のバッチで続きを行います）' : ' / すべて追いつきました'));
+  }
+  return out;
 }
 
 /**
